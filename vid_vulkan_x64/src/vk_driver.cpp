@@ -45,9 +45,20 @@ static int VK_SetMode() {
     const int bpp = g_k2.GetCvarInt("?vid_bpp@@3V?$CCvar@HH@@A", 32);
     const int hz = g_k2.GetCvarInt("?vid_refreshRate@@3V?$CCvar@HH@@A", 60);
     const int mode = g_vk.SetMode(static_cast<int>(w), static_cast<int>(h), bpp, hz, fullscreen);
+    const uint32_t activeW = static_cast<uint32_t>(g_vk.CurrentWidth());
+    const uint32_t activeH = static_cast<uint32_t>(g_vk.CurrentHeight());
+    if (fullscreen && (activeW != w || activeH != h)) {
+        g_k2.SetCvarUIntArray2("?vid_resolution_work@@3V?$CArrayCvar@I@@A", activeW, activeH);
+        uint32_t savedW = 0;
+        uint32_t savedH = 0;
+        if (!g_k2.GetCvarUIntArray2("?vid_resolution@@3V?$CArrayCvar@I@@A", savedW, savedH) ||
+            savedW != activeW || savedH != activeH) {
+            g_k2.SetCvarUIntArray2("?vid_resolution@@3V?$CArrayCvar@I@@A", activeW, activeH);
+        }
+    }
     wchar_t msg[128]{};
-    ::swprintf_s(msg, L"VK_SetMode: %ux%ux%d @ %dHz fullscreen=%d mode=%d %s",
-                 w, h, bpp, hz, fullscreen ? 1 : 0, mode,
+    ::swprintf_s(msg, L"VK_SetMode: %ux%ux%d @ %dHz active=%ux%u fullscreen=%d mode=%d %s",
+                 w, h, bpp, hz, activeW, activeH, fullscreen ? 1 : 0, mode,
                  (mode >= 0 || !fullscreen) ? L"ready" : L"failed");
     g_k2.LogInfo(msg);
     return mode;

@@ -747,6 +747,27 @@ bool K2Bridge::GetCvarUIntArray2(const char* mangledExport, uint32_t& outA, uint
     return outA > 0 && outB > 0;
 }
 
+bool K2Bridge::SetCvarUIntArray2(const char* mangledExport, uint32_t a, uint32_t b) const {
+    if (!m_hK2 || !mangledExport) return false;
+    void* cvar = reinterpret_cast<void*>(::GetProcAddress(m_hK2, mangledExport));
+    if (!cvar) return false;
+    void** vtable = *reinterpret_cast<void***>(cvar);
+    if (!vtable || !vtable[5]) return false;
+
+    wchar_t buf[64]{};
+    ::swprintf_s(buf, L"%u,%u", a, b);
+    K2WString val{};
+    val.storage.inline_buf[0] = L'\0';
+    val.size = 0;
+    val.capacity = 7;
+    AssignWString(&val, buf);
+
+    using FnSet = void (*)(void*, const K2WString*);
+    reinterpret_cast<FnSet>(vtable[5])(cvar, &val);
+    FreeWString(&val);
+    return true;
+}
+
 const std::vector<JuvioShaderCompatEntry>& GetJuvioMissingShaderBindings() {
     static const std::vector<JuvioShaderCompatEntry> kEntries = {
         {"deferred0", "shader_var", "deferred_gbuffer"},

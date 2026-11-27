@@ -237,6 +237,39 @@ void VkContext::EnumerateDisplayAndAAModes() {
     ::swprintf_s(deskBuf, L"Desktop (%dx%dx%d@%d)", deskW, deskH, deskBpp, deskHz);
     m_modes.push_back({deskBuf, deskW, deskH, deskBpp, deskHz});
 
+    // Query active physical panel dimensions so virtual GPU/DSR modes larger than
+    // the monitor (e.g. 7680x4320 on a 1080p panel) do not clutter the menu.
+    int32_t maxMonitorW = deskW;
+    int32_t maxMonitorH = deskH;
+    UINT32 numPaths = 0;
+    UINT32 numDcModes = 0;
+    if (::GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numDcModes) == ERROR_SUCCESS &&
+        numPaths > 0 && numDcModes > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> dcModes(numDcModes);
+        if (::QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(),
+                                 &numDcModes, dcModes.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 p = 0; p < numPaths; ++p) {
+                const UINT32 sIdx = paths[p].sourceInfo.modeInfoIdx;
+                const UINT32 tIdx = paths[p].targetInfo.modeInfoIdx;
+                if (sIdx >= numDcModes || tIdx >= numDcModes) continue;
+                const auto& sm = dcModes[sIdx];
+                const auto& tm = dcModes[tIdx];
+                if (sm.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+                    tm.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                    continue;
+                }
+                if (numPaths == 1 || (sm.sourceMode.position.x == 0 && sm.sourceMode.position.y == 0)) {
+                    const auto& active = tm.targetMode.targetVideoSignalInfo.activeSize;
+                    if (active.cx > 0 && active.cy > 0) {
+                        maxMonitorW = std::max(maxMonitorW, static_cast<int32_t>(active.cx));
+                        maxMonitorH = std::max(maxMonitorH, static_cast<int32_t>(active.cy));
+                    }
+                }
+            }
+        }
+    }
+
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     for (DWORD i = 0; ::EnumDisplaySettingsW(nullptr, i, &dm); ++i) {
@@ -245,6 +278,9 @@ void VkContext::EnumerateDisplayAndAAModes() {
         }
         const int32_t modeW = static_cast<int32_t>(dm.dmPelsWidth);
         const int32_t modeH = static_cast<int32_t>(dm.dmPelsHeight);
+        if (modeW > maxMonitorW || modeH > maxMonitorH) {
+            continue;
+        }
         const int32_t modeBpp = static_cast<int32_t>(dm.dmBitsPerPel);
         const int32_t modeHz = static_cast<int32_t>(dm.dmDisplayFrequency ? dm.dmDisplayFrequency : 60);
         bool dup = false;
@@ -261,6 +297,19 @@ void VkContext::EnumerateDisplayAndAAModes() {
             m_modes.push_back({buf, modeW, modeH, modeBpp, modeHz});
         }
     }
+    if (m_modes.size() <= 1) {
+        wchar_t buf[64]{};
+        ::swprintf_s(buf, L"%dx%dx%d", deskW, deskH, deskBpp);
+        m_modes.push_back({buf, deskW, deskH, deskBpp, deskHz});
+    }
+    // Present monitor resolutions descending from native size so the top of the UI dropdown
+    // immediately lists the display's native resolution down to 800x600.
+    std::sort(m_modes.begin() + 1, m_modes.end(), [](const auto& a, const auto& b) {
+        if (a.w != b.w) return a.w > b.w;
+        if (a.h != b.h) return a.h > b.h;
+        if (a.hz != b.hz) return a.hz > b.hz;
+        return a.bpp > b.bpp;
+    });
     m_curMode = m_modes[0];
 
     m_aaModes.clear();

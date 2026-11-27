@@ -188,6 +188,8 @@ public:
     HWND GetHWnd() const noexcept { return m_hWnd; }
 
     int  GetModeCount() const noexcept { return static_cast<int>(m_modes.size()); }
+    int32_t CurrentWidth() const noexcept { return m_curMode.w; }
+    int32_t CurrentHeight() const noexcept { return m_curMode.h; }
     bool GetMode(int idx, SVidMode* out) const;
     bool GetCurrentMode(SVidMode* out) const;
 

@@ -75,6 +75,7 @@ public:
     bool  GetCvarBool(const char* mangledExport, bool fallback) const;
     float GetCvarFloat(const char* mangledExport, float fallback) const;
     bool  GetCvarUIntArray2(const char* mangledExport, uint32_t& outA, uint32_t& outB) const;
+    bool  SetCvarUIntArray2(const char* mangledExport, uint32_t a, uint32_t b) const;
 
 private:
     void WriteLogLine(const wchar_t* prefix, const wchar_t* msg, bool isWarning) const;
