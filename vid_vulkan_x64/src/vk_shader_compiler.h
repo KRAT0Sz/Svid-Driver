@@ -13,12 +13,19 @@ namespace hon_vk {
 struct ShaderUniformField {
     std::string name;
     uint32_t    offset = 0;
+    uint32_t    size = 0;
 };
 
 struct ShaderSamplerBinding {
     std::string name;
     uint32_t    set = 1;
     uint32_t    binding = 0;
+    uint8_t     dim = 1; // 1=2D, 2=3D, 3=Cube
+};
+
+struct ShaderInputAttr {
+    uint32_t    location = 0;
+    std::string semantic;
 };
 
 struct VkCompiledShader {
@@ -32,6 +39,7 @@ struct VkCompiledShader {
     uint32_t      globalsBinding = 0;
     std::vector<ShaderUniformField>   uniforms;
     std::vector<ShaderSamplerBinding> samplers;
+    std::vector<ShaderInputAttr>      inputs;
 };
 
 struct CompiledShaderPair {
@@ -46,17 +54,20 @@ public:
 
     bool CompileHoNShaderToSpirv(const std::wstring& shaderPath, bool isPixel,
                                  std::vector<uint32_t>& outSpirv,
-                                 const std::vector<std::wstring>& extraDefines = {}) const;
+                                 const std::vector<std::wstring>& extraDefines = {},
+                                 bool quiet = false) const;
     bool CompileHlslToSpirv(const std::string& hlslSource, const wchar_t* targetProfile,
                             const wchar_t* entryPoint, bool shiftPSGlobals,
                             std::vector<uint32_t>& outSpirv,
-                            const std::vector<std::wstring>& extraDefines = {}) const;
+                            const std::vector<std::wstring>& extraDefines = {},
+                            bool quiet = false) const;
 
     int32_t RegisterShader(const CShaderAbiView* shader, bool isPixel);
     int32_t CompileBuiltinOrFile(const std::wstring& relPath, bool isPixel);
     int32_t CompileBuiltinOrFileWithDefines(const std::wstring& relPath, bool isPixel,
                                             const std::wstring& cacheSuffix,
-                                            const std::vector<std::wstring>& extraDefines);
+                                            const std::vector<std::wstring>& extraDefines,
+                                            bool quiet = false);
     void    UnregisterShader(int32_t idx, bool isPixel);
     void    LinkPair(int32_t vsIdx, int32_t psIdx);
 

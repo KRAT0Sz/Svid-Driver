@@ -19,6 +19,12 @@ enum class EffectShaderKind : uint8_t {
     Effect3D,
 };
 
+struct MaterialSamplerSlot {
+    std::string nameLower;
+    int32_t     texIndex = -1;
+    int32_t     texIndex2 = -1;
+};
+
 struct MaterialPhaseInfo {
     bool             valid = false;
     int32_t          srcBlend = K2_BLEND_SRC_ALPHA;
@@ -31,11 +37,23 @@ struct MaterialPhaseInfo {
     int32_t          normalSpecTexIndex = -1;
     float            specularLevel = 1.0f;
     float            glossiness = 16.0f;
+    float            reflect = 1.0f;
     float            diffuseColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    std::wstring     vsName;
+    std::wstring     psName;
+    std::vector<MaterialSamplerSlot> samplers;
     EffectShaderKind effectShader = EffectShaderKind::Standard;
     float            borderSharpness = 4.0f;
     float            uvScroll[2] = {0.0f, 0.0f};
     float            uvScale[2] = {1.0f, 1.0f};
+
+    const MaterialSamplerSlot* FindSampler(const char* name) const noexcept {
+        if (!name) return nullptr;
+        for (const auto& s : samplers) {
+            if (s.nameLower == name) return &s;
+        }
+        return nullptr;
+    }
 };
 
 class K2Bridge {
@@ -58,6 +76,7 @@ public:
     bool    ResolveMaterialPhaseInfo(ResHandle hMaterial, int phase, MaterialPhaseInfo& outInfo, float paramTime = 0.0f) const;
     uint32_t GetMaterialNumPasses(ResHandle hMaterial, int phase) const;
     bool    ResolveMaterialPhasePass(ResHandle hMaterial, int phase, uint32_t passIdx, MaterialPhaseInfo& outInfo, float paramTime = 0.0f) const;
+    bool    QueryMaterialParameter(ResHandle hMaterial, const char* paramName, float paramTime, float outVec4[4], int& outDims) const;
     ResHandle GetMeshMaterialHandle(CIModelAbiView* modelData, uint32_t hSkin, uint32_t meshIdx) const;
     CModelAbiView* ResolveModel(ResHandle hModel) const;
     uint32_t       GetK2ModelMeshCount(const CIModelAbiView* modelData) const;
@@ -110,6 +129,8 @@ private:
     using FnMatGetParam     = const void* (*)(const void* mat, const K2WString& name);
     using FnParamGetFloat   = float (*)(const void* param, float fTime);
     using FnParamGetVec2    = CVec2f* (*)(const void* param, CVec2f* outRet, float fTime);
+    using FnParamGetVec3    = CVec3f* (*)(const void* param, CVec3f* outRet, float fTime);
+    using FnParamGetVec4    = CVec4f* (*)(const void* param, CVec4f* outRet, float fTime);
 
     FnHeapMalloc     m_pfnHeapMalloc     = nullptr;
     FnHeapFree       m_pfnHeapFree       = nullptr;
@@ -140,6 +161,8 @@ private:
     FnMatGetParam     m_pfnMatGetParam      = nullptr;
     FnParamGetFloat   m_pfnParamGetFloat    = nullptr;
     FnParamGetVec2    m_pfnParamGetVec2     = nullptr;
+    FnParamGetVec3    m_pfnParamGetVec3     = nullptr;
+    FnParamGetVec4    m_pfnParamGetVec4     = nullptr;
 };
 
 struct JuvioShaderCompatEntry {

@@ -140,6 +140,10 @@ bool K2Bridge::Init() {
         ::GetProcAddress(m_hK2, "?GetFloat@IMaterialParameter@@QEBAMM@Z"));
     m_pfnParamGetVec2 = reinterpret_cast<FnParamGetVec2>(
         ::GetProcAddress(m_hK2, "?GetVec2@IMaterialParameter@@QEBA?AV?$CVec2@M@@M@Z"));
+    m_pfnParamGetVec3 = reinterpret_cast<FnParamGetVec3>(
+        ::GetProcAddress(m_hK2, "?GetVec3@IMaterialParameter@@QEBA?AV?$CVec3@M@@M@Z"));
+    m_pfnParamGetVec4 = reinterpret_cast<FnParamGetVec4>(
+        ::GetProcAddress(m_hK2, "?GetVec4@IMaterialParameter@@QEBA?AV?$CVec4@M@@M@Z"));
     return true;
 }
 
@@ -349,6 +353,25 @@ bool K2Bridge::ParsePhasePtr(const uint8_t* phaseBytes, MaterialPhaseInfo& outIn
     std::memcpy(&outInfo.cullMode, phaseBytes + 0x60, sizeof(int32_t));
     std::memcpy(&outInfo.flags,    phaseBytes + 0x6c, sizeof(int32_t));
 
+    auto toLowerAscii = [](const std::wstring& ws) -> std::string {
+        std::string s;
+        s.reserve(ws.size());
+        for (wchar_t ch : ws) {
+            if (ch >= L'A' && ch <= L'Z') s.push_back(static_cast<char>(ch + 32));
+            else if (ch >= 0 && ch < 128) s.push_back(static_cast<char>(ch));
+        }
+        return s;
+    };
+    auto toLowerWide = [](std::wstring ws) -> std::wstring {
+        for (wchar_t& ch : ws) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + 32);
+        }
+        return ws;
+    };
+
+    outInfo.vsName = toLowerWide(ReadWString(*reinterpret_cast<const K2WString*>(phaseBytes + 0x08)));
+    outInfo.psName = toLowerWide(ReadWString(*reinterpret_cast<const K2WString*>(phaseBytes + 0x30)));
+
     const uint8_t* sampFirst = nullptr;
     const uint8_t* sampLast = nullptr;
     std::memcpy(&sampFirst, phaseBytes + 0x70, sizeof(sampFirst));
@@ -357,54 +380,38 @@ bool K2Bridge::ParsePhasePtr(const uint8_t* phaseBytes, MaterialPhaseInfo& outIn
         ? static_cast<int>((sampLast - sampFirst) / 0x68)
         : 0;
 
-    auto readSamplerTexPair = [&](int idx, int32_t& outIdx1, int32_t& outIdx2) {
-        outIdx1 = -1;
-        outIdx2 = -1;
-        if (idx < 0 || idx >= numSamplers) return;
+    int revIdx = -1;
+    outInfo.samplers.reserve(static_cast<size_t>(std::max(0, std::min(numSamplers, 16))));
+    for (int idx = 0; idx < numSamplers && idx < 16; ++idx) {
         const auto* smp = m_pfnPhaseGetSampler
             ? static_cast<const uint8_t*>(m_pfnPhaseGetSampler(phaseBytes, idx))
             : (sampFirst + static_cast<size_t>(idx) * 0x68);
-        if (!smp) return;
+        if (!smp) continue;
+
+        const std::string sName = toLowerAscii(ReadWString(*reinterpret_cast<const K2WString*>(smp)));
         ResHandle hTex = 0xffffffffu;
         std::memcpy(&hTex, smp + 0x5c, sizeof(hTex));
-        ResolveTexturePair(hTex, outIdx1, outIdx2);
-    };
+        int32_t idx1 = -1, idx2 = -1;
+        ResolveTexturePair(hTex, idx1, idx2);
 
-    int diffIdx = -1;
-    int revIdx = -1;
-    int normIdx = -1;
-    if (m_pfnPhaseGetSamplerIdx && numSamplers > 0) {
-        K2WString k2Name{};
-        k2Name.capacity = 7;
-        AssignWString(&k2Name, L"diffuse");
-        diffIdx = m_pfnPhaseGetSamplerIdx(phaseBytes, k2Name);
-        if (diffIdx < 0) {
-            AssignWString(&k2Name, L"diffuse0");
-            diffIdx = m_pfnPhaseGetSamplerIdx(phaseBytes, k2Name);
+        outInfo.samplers.push_back({sName, idx1, idx2});
+
+        if (sName == "diffuse" || (sName == "diffuse0" && outInfo.diffuseTexIndex < 0)) {
+            outInfo.diffuseTexIndex = idx1;
+        } else if (sName == "reveal") {
+            outInfo.revealTexIndex = idx1;
+            revIdx = idx;
+        } else if (sName == "normalmap" || (sName == "normalmap0" && outInfo.normalTexIndex < 0) ||
+                   (sName == "normalmap_0" && outInfo.normalTexIndex < 0)) {
+            outInfo.normalTexIndex = idx1;
+            outInfo.normalSpecTexIndex = idx2;
         }
-        AssignWString(&k2Name, L"reveal");
-        revIdx = m_pfnPhaseGetSamplerIdx(phaseBytes, k2Name);
-        AssignWString(&k2Name, L"normalmap");
-        normIdx = m_pfnPhaseGetSamplerIdx(phaseBytes, k2Name);
-        if (normIdx < 0) {
-            AssignWString(&k2Name, L"normalmap0");
-            normIdx = m_pfnPhaseGetSamplerIdx(phaseBytes, k2Name);
-        }
-        FreeWString(&k2Name);
     }
-    if (diffIdx < 0 && numSamplers > 0) {
-        diffIdx = 0;
+    if (outInfo.diffuseTexIndex < 0 && !outInfo.samplers.empty()) {
+        outInfo.diffuseTexIndex = outInfo.samplers[0].texIndex;
     }
 
-    int32_t unused = -1;
-    readSamplerTexPair(diffIdx, outInfo.diffuseTexIndex, unused);
-    readSamplerTexPair(revIdx, outInfo.revealTexIndex, unused);
-    readSamplerTexPair(normIdx, outInfo.normalTexIndex, outInfo.normalSpecTexIndex);
-
-    std::wstring psName = ReadWString(*reinterpret_cast<const K2WString*>(phaseBytes + 0x30));
-    for (wchar_t& ch : psName) {
-        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + 32);
-    }
+    const std::wstring& psName = outInfo.psName;
     if (psName == L"effect_fire_trail") {
         outInfo.effectShader = EffectShaderKind::FireTrail;
     } else if (psName.rfind(L"effect_fire", 0) == 0) {
@@ -507,11 +514,13 @@ bool K2Bridge::ResolveMaterialPhasePass(ResHandle hMaterial, int phase, uint32_t
             outInfo.diffuseColor[i] = diffCol[i];
         }
     }
-    float specLvl = 1.0f, gloss = 16.0f;
+    float specLvl = 1.0f, gloss = 16.0f, refl = 1.0f;
     std::memcpy(&specLvl, matBytes + 0xd8, sizeof(specLvl));
     std::memcpy(&gloss,   matBytes + 0xdc, sizeof(gloss));
+    std::memcpy(&refl,    matBytes + 0xe4, sizeof(refl));
     if (std::isfinite(specLvl) && specLvl >= 0.0f && specLvl <= 20.0f) outInfo.specularLevel = specLvl;
     if (std::isfinite(gloss)   && gloss >= 1.0f   && gloss <= 4096.0f) outInfo.glossiness = gloss;
+    if (std::isfinite(refl)    && refl >= 0.0f    && refl <= 20.0f)    outInfo.reflect = refl;
 
     if (m_pfnMatGetParam && (m_pfnParamGetFloat || m_pfnParamGetVec2)) {
         K2WString pName{};
@@ -552,6 +561,58 @@ bool K2Bridge::ResolveMaterialPhasePass(ResHandle hMaterial, int phase, uint32_t
 
 bool K2Bridge::ResolveMaterialPhaseInfo(ResHandle hMaterial, int phase, MaterialPhaseInfo& outInfo, float paramTime) const {
     return ResolveMaterialPhasePass(hMaterial, phase, 0u, outInfo, paramTime);
+}
+
+bool K2Bridge::QueryMaterialParameter(ResHandle hMaterial, const char* paramName, float paramTime,
+                                      float outVec4[4], int& outDims) const {
+    outDims = 0;
+    if (!paramName || !*paramName || !outVec4 || hMaterial == 0 || hMaterial == 0xffffffffu) return false;
+    if (!m_ppResourceManager || !*m_ppResourceManager || !m_pfnGetMaterial || !m_pfnMatGetParam) return false;
+
+    const void* mat = m_pfnGetMaterial(*m_ppResourceManager, hMaterial);
+    if (!mat) return false;
+
+    std::wstring wName;
+    for (const char* p = paramName; *p; ++p) {
+        wName.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+    }
+    K2WString k2Name{};
+    k2Name.capacity = 7;
+    AssignWString(&k2Name, wName.c_str());
+    const void* param = m_pfnMatGetParam(mat, k2Name);
+    FreeWString(&k2Name);
+    if (!param) return false;
+
+    int32_t pType = 0;
+    std::memcpy(&pType, static_cast<const uint8_t*>(param) + 0x28, sizeof(pType));
+    if (pType == 4 && m_pfnParamGetVec2) {
+        CVec2f v{};
+        m_pfnParamGetVec2(param, &v, paramTime);
+        outVec4[0] = v.x; outVec4[1] = v.y; outVec4[2] = 0.0f; outVec4[3] = 1.0f;
+        outDims = 2;
+        return std::isfinite(v.x) && std::isfinite(v.y);
+    }
+    if (pType == 5 && m_pfnParamGetVec3) {
+        CVec3f v{};
+        m_pfnParamGetVec3(param, &v, paramTime);
+        outVec4[0] = v.x; outVec4[1] = v.y; outVec4[2] = v.z; outVec4[3] = 1.0f;
+        outDims = 3;
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    }
+    if (pType == 6 && m_pfnParamGetVec4) {
+        CVec4f v{};
+        m_pfnParamGetVec4(param, &v, paramTime);
+        outVec4[0] = v.x; outVec4[1] = v.y; outVec4[2] = v.z; outVec4[3] = v.w;
+        outDims = 4;
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
+    }
+    if (m_pfnParamGetFloat && pType >= 1 && pType <= 6) {
+        const float v = m_pfnParamGetFloat(param, paramTime);
+        outVec4[0] = v; outVec4[1] = v; outVec4[2] = v; outVec4[3] = v;
+        outDims = 1;
+        return std::isfinite(v);
+    }
+    return false;
 }
 
 ResHandle K2Bridge::GetMeshMaterialHandle(CIModelAbiView* modelData, uint32_t hSkin, uint32_t meshIdx) const {

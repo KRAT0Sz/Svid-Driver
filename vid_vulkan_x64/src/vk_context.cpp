@@ -712,6 +712,12 @@ bool VkContext::CreateTextureInfrastructure() {
     }
     if (::vkCreateSampler(m_device, &sci, nullptr, &m_linearSampler) != VK_SUCCESS) return false;
 
+    VkSamplerCreateInfo rsci = sci;
+    rsci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    rsci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    rsci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if (::vkCreateSampler(m_device, &rsci, nullptr, &m_repeatSampler) != VK_SUCCESS) return false;
+
     VkSamplerCreateInfo vsci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     vsci.magFilter = VK_FILTER_LINEAR;
     vsci.minFilter = VK_FILTER_LINEAR;
@@ -735,61 +741,75 @@ bool VkContext::CreateTextureInfrastructure() {
     dpci.pPoolSizes = &ps;
     if (::vkCreateDescriptorPool(m_device, &dpci, nullptr, &m_texDescPool) != VK_SUCCESS) return false;
 
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ici.extent = {1, 1, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (::vkCreateImage(m_device, &ici, nullptr, &m_defaultWhiteImage) != VK_SUCCESS) return false;
+    auto createSolidFallback = [&](VkImageType imgType, VkImageViewType viewType, uint32_t layers,
+                                   VkImageCreateFlags flags, uint32_t rgba,
+                                   VkImage& outImg, VkDeviceMemory& outMem, VkImageView& outView) -> bool {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.flags = flags;
+        ici.imageType = imgType;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {1, 1, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = layers;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (::vkCreateImage(m_device, &ici, nullptr, &outImg) != VK_SUCCESS) return false;
 
-    VkMemoryRequirements req{};
-    ::vkGetImageMemoryRequirements(m_device, m_defaultWhiteImage, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (::vkAllocateMemory(m_device, &mai, nullptr, &m_defaultWhiteMemory) != VK_SUCCESS) return false;
-    ::vkBindImageMemory(m_device, m_defaultWhiteImage, m_defaultWhiteMemory, 0);
+        VkMemoryRequirements req{};
+        ::vkGetImageMemoryRequirements(m_device, outImg, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (::vkAllocateMemory(m_device, &mai, nullptr, &outMem) != VK_SUCCESS) return false;
+        ::vkBindImageMemory(m_device, outImg, outMem, 0);
 
-    VkBuffer stgBuf = VK_NULL_HANDLE;
-    VkDeviceMemory stgMem = VK_NULL_HANDLE;
-    if (CreateBuffer(4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     stgBuf, stgMem)) {
-        void* mapped = nullptr;
-        ::vkMapMemory(m_device, stgMem, 0, 4, 0, &mapped);
-        const uint32_t white = 0xffffffffu;
-        std::memcpy(mapped, &white, 4);
-        ::vkUnmapMemory(m_device, stgMem);
+        const uint32_t byteSz = layers * 4u;
+        VkBuffer stgBuf = VK_NULL_HANDLE;
+        VkDeviceMemory stgMem = VK_NULL_HANDLE;
+        if (CreateBuffer(byteSz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         stgBuf, stgMem)) {
+            void* mapped = nullptr;
+            ::vkMapMemory(m_device, stgMem, 0, byteSz, 0, &mapped);
+            auto* dstPx = static_cast<uint32_t*>(mapped);
+            for (uint32_t i = 0; i < layers; ++i) dstPx[i] = rgba;
+            ::vkUnmapMemory(m_device, stgMem);
 
-        SubmitImmediate([&](VkCommandBuffer cmd) {
-            TransitionImageLayout(cmd, m_defaultWhiteImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            VkBufferImageCopy region{};
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {1, 1, 1};
-            ::vkCmdCopyBufferToImage(cmd, stgBuf, m_defaultWhiteImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            TransitionImageLayout(cmd, m_defaultWhiteImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        });
-        ::vkDestroyBuffer(m_device, stgBuf, nullptr);
-        ::vkFreeMemory(m_device, stgMem, nullptr);
-    }
+            SubmitImmediate([&](VkCommandBuffer cmd) {
+                TransitionImageLayout(cmd, outImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layers, 1);
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+                region.imageExtent = {1, 1, 1};
+                ::vkCmdCopyBufferToImage(cmd, stgBuf, outImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                TransitionImageLayout(cmd, outImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, layers, 1);
+            });
+            ::vkDestroyBuffer(m_device, stgBuf, nullptr);
+            ::vkFreeMemory(m_device, stgMem, nullptr);
+        }
 
-    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    ivci.image = m_defaultWhiteImage;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (::vkCreateImageView(m_device, &ivci, nullptr, &m_defaultWhiteView) != VK_SUCCESS) return false;
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = outImg;
+        ivci.viewType = viewType;
+        ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+        return ::vkCreateImageView(m_device, &ivci, nullptr, &outView) == VK_SUCCESS;
+    };
+
+    if (!createSolidFallback(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 1, 0, 0xffffffffu,
+                             m_defaultWhiteImage, m_defaultWhiteMemory, m_defaultWhiteView)) return false;
+    if (!createSolidFallback(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 1, 0, 0x00000000u,
+                             m_defaultBlackImage, m_defaultBlackMemory, m_defaultBlackView)) return false;
+    if (!createSolidFallback(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE, 6, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, 0xff000000u,
+                             m_defaultBlackCubeImage, m_defaultBlackCubeMemory, m_defaultBlackCubeView)) return false;
+    if (!createSolidFallback(VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D, 1, 0, 0xffffffffu,
+                             m_defaultVolumeImage, m_defaultVolumeMemory, m_defaultVolumeView)) return false;
 
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = m_texDescPool;
     dsai.descriptorSetCount = 1;
     dsai.pSetLayouts = &m_texSetLayout;
     if (::vkAllocateDescriptorSets(m_device, &dsai, &m_defaultWhiteDescSet) != VK_SUCCESS) return false;
-
     VkDescriptorImageInfo dii{m_linearSampler, m_defaultWhiteView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     wds.dstSet = m_defaultWhiteDescSet;
@@ -798,55 +818,6 @@ bool VkContext::CreateTextureInfrastructure() {
     wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wds.pImageInfo = &dii;
     ::vkUpdateDescriptorSets(m_device, 1, &wds, 0, nullptr);
-
-    VkImageCreateInfo vici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    vici.imageType = VK_IMAGE_TYPE_3D;
-    vici.format = VK_FORMAT_R8G8B8A8_UNORM;
-    vici.extent = {1, 1, 1};
-    vici.mipLevels = 1;
-    vici.arrayLayers = 1;
-    vici.samples = VK_SAMPLE_COUNT_1_BIT;
-    vici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    vici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (::vkCreateImage(m_device, &vici, nullptr, &m_defaultVolumeImage) != VK_SUCCESS) return false;
-
-    VkMemoryRequirements vreq{};
-    ::vkGetImageMemoryRequirements(m_device, m_defaultVolumeImage, &vreq);
-    VkMemoryAllocateInfo vmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    vmai.allocationSize = vreq.size;
-    vmai.memoryTypeIndex = FindMemoryType(vreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (::vkAllocateMemory(m_device, &vmai, nullptr, &m_defaultVolumeMemory) != VK_SUCCESS) return false;
-    ::vkBindImageMemory(m_device, m_defaultVolumeImage, m_defaultVolumeMemory, 0);
-
-    VkBuffer vstBuf = VK_NULL_HANDLE;
-    VkDeviceMemory vstMem = VK_NULL_HANDLE;
-    if (CreateBuffer(4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     vstBuf, vstMem)) {
-        void* mapped = nullptr;
-        ::vkMapMemory(m_device, vstMem, 0, 4, 0, &mapped);
-        const uint32_t white = 0xffffffffu;
-        std::memcpy(mapped, &white, 4);
-        ::vkUnmapMemory(m_device, vstMem);
-
-        SubmitImmediate([&](VkCommandBuffer cmd) {
-            TransitionImageLayout(cmd, m_defaultVolumeImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            VkBufferImageCopy region{};
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {1, 1, 1};
-            ::vkCmdCopyBufferToImage(cmd, vstBuf, m_defaultVolumeImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            TransitionImageLayout(cmd, m_defaultVolumeImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        });
-        ::vkDestroyBuffer(m_device, vstBuf, nullptr);
-        ::vkFreeMemory(m_device, vstMem, nullptr);
-    }
-
-    VkImageViewCreateInfo vivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vivci.image = m_defaultVolumeImage;
-    vivci.viewType = VK_IMAGE_VIEW_TYPE_3D;
-    vivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    vivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (::vkCreateImageView(m_device, &vivci, nullptr, &m_defaultVolumeView) != VK_SUCCESS) return false;
 
     if (::vkAllocateDescriptorSets(m_device, &dsai, &m_defaultVolumeDescSet) != VK_SUCCESS) return false;
     VkDescriptorImageInfo vdii{m_volumeSampler, m_defaultVolumeView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -1132,13 +1103,29 @@ bool VkContext::Init3DPipeline(VkShaderCompiler* shaders) {
         m_ownsFallbackMeshPs = true;
     }
 
+    VkCompiledShader fallbackInitVs{}, fallbackInitPs{};
+    const VkCompiledShader* initVs = m_shaders ? m_shaders->GetShaderSlot(m_meshVsIdx, false) : nullptr;
+    const VkCompiledShader* initSkVs = m_shaders ? m_shaders->GetShaderSlot(m_meshSkinnedVsIdx, false) : nullptr;
+    const VkCompiledShader* initPs = m_shaders ? m_shaders->GetShaderSlot(m_meshPsIdx, true) : nullptr;
+    if (!initVs && !m_fallbackMeshVsSpirv.empty()) {
+        VkShaderCompiler::ReflectSpirv(m_fallbackMeshVsSpirv, fallbackInitVs);
+        fallbackInitVs.module = m_meshVsMod;
+        initVs = &fallbackInitVs;
+    }
+    if (!initPs && !m_fallbackMeshPsSpirv.empty()) {
+        fallbackInitPs.isPixel = true;
+        VkShaderCompiler::ReflectSpirv(m_fallbackMeshPsSpirv, fallbackInitPs);
+        fallbackInitPs.module = m_meshPsMod;
+        initPs = &fallbackInitPs;
+    }
+
     m_pipeline3DMesh = GetOrCreateMeshPipeline(
-        false, false, true, true, true, K2_BLEND_SRC_ALPHA, K2_BLEND_ONE_MINUS_SRC_ALPHA);
+        initVs, initPs, false, true, true, true, K2_BLEND_SRC_ALPHA, K2_BLEND_ONE_MINUS_SRC_ALPHA, true, K2_CULL_NONE);
     if (m_pipeline3DMesh == VK_NULL_HANDLE) return false;
 
-    if (m_meshSkinnedVsMod != VK_NULL_HANDLE) {
+    if (initSkVs && initSkVs->module != VK_NULL_HANDLE) {
         m_pipeline3DMeshSkinned = GetOrCreateMeshPipeline(
-            true, false, true, true, true, K2_BLEND_SRC_ALPHA, K2_BLEND_ONE_MINUS_SRC_ALPHA);
+            initSkVs, initPs, true, true, true, true, K2_BLEND_SRC_ALPHA, K2_BLEND_ONE_MINUS_SRC_ALPHA, true, K2_CULL_NONE);
         if (m_pipeline3DMeshSkinned != VK_NULL_HANDLE) {
             g_k2.LogInfo(L"Init3DPipeline: compiled skinned mesh pipeline (NUM_BONES=72)");
         } else {
@@ -1494,12 +1481,19 @@ void VkContext::Shutdown() {
         if (m_defaultVolumeView != VK_NULL_HANDLE) { ::vkDestroyImageView(m_device, m_defaultVolumeView, nullptr); m_defaultVolumeView = VK_NULL_HANDLE; }
         if (m_defaultVolumeImage != VK_NULL_HANDLE) { ::vkDestroyImage(m_device, m_defaultVolumeImage, nullptr); m_defaultVolumeImage = VK_NULL_HANDLE; }
         if (m_defaultVolumeMemory != VK_NULL_HANDLE) { ::vkFreeMemory(m_device, m_defaultVolumeMemory, nullptr); m_defaultVolumeMemory = VK_NULL_HANDLE; }
+        if (m_defaultBlackCubeView != VK_NULL_HANDLE) { ::vkDestroyImageView(m_device, m_defaultBlackCubeView, nullptr); m_defaultBlackCubeView = VK_NULL_HANDLE; }
+        if (m_defaultBlackCubeImage != VK_NULL_HANDLE) { ::vkDestroyImage(m_device, m_defaultBlackCubeImage, nullptr); m_defaultBlackCubeImage = VK_NULL_HANDLE; }
+        if (m_defaultBlackCubeMemory != VK_NULL_HANDLE) { ::vkFreeMemory(m_device, m_defaultBlackCubeMemory, nullptr); m_defaultBlackCubeMemory = VK_NULL_HANDLE; }
+        if (m_defaultBlackView != VK_NULL_HANDLE) { ::vkDestroyImageView(m_device, m_defaultBlackView, nullptr); m_defaultBlackView = VK_NULL_HANDLE; }
+        if (m_defaultBlackImage != VK_NULL_HANDLE) { ::vkDestroyImage(m_device, m_defaultBlackImage, nullptr); m_defaultBlackImage = VK_NULL_HANDLE; }
+        if (m_defaultBlackMemory != VK_NULL_HANDLE) { ::vkFreeMemory(m_device, m_defaultBlackMemory, nullptr); m_defaultBlackMemory = VK_NULL_HANDLE; }
         if (m_defaultWhiteView != VK_NULL_HANDLE) { ::vkDestroyImageView(m_device, m_defaultWhiteView, nullptr); m_defaultWhiteView = VK_NULL_HANDLE; }
         if (m_defaultWhiteImage != VK_NULL_HANDLE) { ::vkDestroyImage(m_device, m_defaultWhiteImage, nullptr); m_defaultWhiteImage = VK_NULL_HANDLE; }
         if (m_defaultWhiteMemory != VK_NULL_HANDLE) { ::vkFreeMemory(m_device, m_defaultWhiteMemory, nullptr); m_defaultWhiteMemory = VK_NULL_HANDLE; }
         if (m_texDescPool != VK_NULL_HANDLE) { ::vkDestroyDescriptorPool(m_device, m_texDescPool, nullptr); m_texDescPool = VK_NULL_HANDLE; }
         if (m_texSetLayout != VK_NULL_HANDLE) { ::vkDestroyDescriptorSetLayout(m_device, m_texSetLayout, nullptr); m_texSetLayout = VK_NULL_HANDLE; }
         if (m_volumeSampler != VK_NULL_HANDLE) { ::vkDestroySampler(m_device, m_volumeSampler, nullptr); m_volumeSampler = VK_NULL_HANDLE; }
+        if (m_repeatSampler != VK_NULL_HANDLE) { ::vkDestroySampler(m_device, m_repeatSampler, nullptr); m_repeatSampler = VK_NULL_HANDLE; }
         if (m_linearSampler != VK_NULL_HANDLE) { ::vkDestroySampler(m_device, m_linearSampler, nullptr); m_linearSampler = VK_NULL_HANDLE; }
 
         DestroySwapchain();
@@ -1737,19 +1731,33 @@ void VkContext::WriteMeshUniforms(const VkCompiledShader* sh, const CCameraAbiVi
         lighting ? lighting->sunDir.z : 0.57735f,
         0.0f
     };
+    const float sunDirView[4] = {
+        sunDir[0] * view[0] + sunDir[1] * view[4] + sunDir[2] * view[8],
+        sunDir[0] * view[1] + sunDir[1] * view[5] + sunDir[2] * view[9],
+        sunDir[0] * view[2] + sunDir[1] * view[6] + sunDir[2] * view[10],
+        0.0f
+    };
+    const bool litOn = !lighting || lighting->lightingEnabled;
     const float ambient[3] = {
-        lighting ? lighting->ambient.x : 0.35f,
-        lighting ? lighting->ambient.y : 0.35f,
-        lighting ? lighting->ambient.z : 0.40f
+        litOn ? (lighting ? lighting->ambient.x : 0.35f) : 1.0f,
+        litOn ? (lighting ? lighting->ambient.y : 0.35f) : 1.0f,
+        litOn ? (lighting ? lighting->ambient.z : 0.40f) : 1.0f
     };
     const float sunCol[3] = {
-        lighting ? lighting->sunColor.x : 0.95f,
-        lighting ? lighting->sunColor.y : 0.90f,
-        lighting ? lighting->sunColor.z : 0.85f
+        litOn ? (lighting ? lighting->sunColor.x : 0.95f) : 0.0f,
+        litOn ? (lighting ? lighting->sunColor.y : 0.90f) : 0.0f,
+        litOn ? (lighting ? lighting->sunColor.z : 0.85f) : 0.0f
     };
     const float spec[2] = {
-        lighting ? lighting->specLevel : 1.0f,
+        litOn ? (lighting ? lighting->specLevel : 1.0f) : 0.0f,
         lighting ? lighting->glossiness : 16.0f
+    };
+    const float reflectVal = lighting ? lighting->reflect : 1.0f;
+    const float teamCol[4] = {
+        lighting ? lighting->teamColor[0] : 1.0f,
+        lighting ? lighting->teamColor[1] : 1.0f,
+        lighting ? lighting->teamColor[2] : 1.0f,
+        lighting ? lighting->teamColor[3] : 1.0f
     };
     const float diffuseCol[4] = {
         lighting ? lighting->diffuseColor[0] : 1.0f,
@@ -1767,6 +1775,24 @@ void VkContext::WriteMeshUniforms(const VkCompiledShader* sh, const CCameraAbiVi
         outLocal[0] = wv[0] * worldRotateRows[0] + wv[1] * worldRotateRows[1] + wv[2] * worldRotateRows[2];
         outLocal[1] = wv[0] * worldRotateRows[4] + wv[1] * worldRotateRows[5] + wv[2] * worldRotateRows[6];
         outLocal[2] = wv[0] * worldRotateRows[8] + wv[1] * worldRotateRows[9] + wv[2] * worldRotateRows[10];
+    };
+    const float camPosWorld[3] = {
+        cam ? cam->v3Origin[0] : 0.0f,
+        cam ? cam->v3Origin[1] : 0.0f,
+        cam ? cam->v3Origin[2] : 0.0f
+    };
+    const float dxCam = camPosWorld[0] - modelMat[12];
+    const float dyCam = camPosWorld[1] - modelMat[13];
+    const float dzCam = camPosWorld[2] - modelMat[14];
+    auto camToLocalCoord = [&](int r0) -> float {
+        const float axSq = modelMat[r0] * modelMat[r0] +
+                           modelMat[r0 + 1] * modelMat[r0 + 1] +
+                           modelMat[r0 + 2] * modelMat[r0 + 2];
+        if (axSq < 1e-8f) return 0.0f;
+        return (dxCam * modelMat[r0] + dyCam * modelMat[r0 + 1] + dzCam * modelMat[r0 + 2]) / axSq;
+    };
+    const float camPosLocal[4] = {
+        camToLocalCoord(0), camToLocalCoord(4), camToLocalCoord(8), 1.0f
     };
     const float camFwdWorld[3] = {
         cam ? cam->vAxisForward[0] : 0.0f,
@@ -1788,14 +1814,38 @@ void VkContext::WriteMeshUniforms(const VkCompiledShader* sh, const CCameraAbiVi
     toLocalVec(camRightWorld, camRightLocal);
     toLocalVec(camUpWorld, camUpLocal);
     const float viewUp[3] = {view[8], view[9], view[10]};
-    const float camTime = cam ? cam->fTime : 0.0f;
+    const float camTime = (cam && cam->fTime > 0.001f)
+        ? cam->fTime
+        : (static_cast<float>(::GetTickCount64() % 3600000ULL) * 0.001f);
+
+    static constexpr float kOneVec4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    static constexpr float kFresnelDef[3] = {0.8f, 0.0f, 0.0f};
+    static constexpr float kZeroVec4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    static constexpr float kHalfFloat = 0.5f;
+    static constexpr float kOneFloat = 1.0f;
 
     auto writeBytes = [&](uint32_t off, const void* data, size_t sz) {
         if (off + sz <= m_ubo3DSliceBytes) std::memcpy(dst + off, data, sz);
     };
+    auto writeSized = [&](const ShaderUniformField& u, const void* data, size_t maxBytes) {
+        const size_t sz = (u.size > 0u) ? std::min(maxBytes, static_cast<size_t>(u.size)) : maxBytes;
+        writeBytes(u.offset, data, sz);
+    };
 
     if (sh && !sh->uniforms.empty()) {
         for (const auto& u : sh->uniforms) {
+            bool wroteCustom = false;
+            if (lighting && lighting->customParams) {
+                for (const auto& cp : *lighting->customParams) {
+                    if (cp.name == u.name) {
+                        writeSized(u, cp.values, sizeof(cp.values));
+                        wroteCustom = true;
+                        break;
+                    }
+                }
+            }
+            if (wroteCustom) continue;
+
             if (u.name == "mWorldViewProj")           writeBytes(u.offset, worldViewProj, sizeof(worldViewProj));
             else if (u.name == "mWorldViewOffset")    writeBytes(u.offset, worldViewOff, sizeof(worldViewOff));
             else if (u.name == "mWorldView")          writeBytes(u.offset, worldView, sizeof(worldView));
@@ -1808,16 +1858,28 @@ void VkContext::WriteMeshUniforms(const VkCompiledShader* sh, const CCameraAbiVi
             else if (u.name == "mWorldViewRotate")    writeBytes(u.offset, worldViewRotateRows, sizeof(worldViewRotateRows) - 4u);
             else if (u.name == "fTime")               writeBytes(u.offset, &camTime, sizeof(camTime));
             else if (u.name == "vViewUp")             writeBytes(u.offset, viewUp, sizeof(viewUp));
-            else if (u.name == "vSunPositionWorld")   writeBytes(u.offset, sunDir, (sh->isPixel ? 12u : 16u));
-            else if (u.name == "vAmbient")            writeBytes(u.offset, ambient, sizeof(ambient));
-            else if (u.name == "vSunColor")           writeBytes(u.offset, sunCol, sizeof(sunCol));
-            else if (u.name == "vDiffuseColor")       writeBytes(u.offset, diffuseCol, sizeof(diffuseCol));
-            else if (u.name == "vObjectColor")        writeBytes(u.offset, &color, sizeof(color));
-            else if (u.name == "vColor")              writeBytes(u.offset, &vColorOut, sizeof(vColorOut));
-            else if (u.name == "vSpec")               writeBytes(u.offset, spec, sizeof(spec));
-            else if (u.name == "vCameraForward")      writeBytes(u.offset, camFwdLocal, sizeof(camFwdLocal));
-            else if (u.name == "vCameraRight")        writeBytes(u.offset, camRightLocal, sizeof(camRightLocal));
-            else if (u.name == "vCameraUp")           writeBytes(u.offset, camUpLocal, sizeof(camUpLocal));
+            else if (u.name == "vSunPositionWorld")   writeSized(u, sunDir, sh->isPixel ? 12u : 16u);
+            else if (u.name == "vSunPositionView")    writeSized(u, sunDirView, sh->isPixel ? 12u : 16u);
+            else if (u.name == "vAmbient")            writeSized(u, ambient, sizeof(ambient));
+            else if (u.name == "vSunColor")           writeSized(u, sunCol, sizeof(sunCol));
+            else if (u.name == "vDiffuseColor")       writeSized(u, diffuseCol, sizeof(diffuseCol));
+            else if (u.name == "vObjectColor")        writeSized(u, &color, sizeof(color));
+            else if (u.name == "vColor")              writeSized(u, &vColorOut, sizeof(vColorOut));
+            else if (u.name == "vSpec")               writeSized(u, spec, sizeof(spec));
+            else if (u.name == "vTeamColor")          writeSized(u, teamCol, sizeof(teamCol));
+            else if (u.name == "fReflect")            writeBytes(u.offset, &reflectVal, sizeof(reflectVal));
+            else if (u.name == "fReflectScale")       writeBytes(u.offset, &kOneFloat, sizeof(kOneFloat));
+            else if (u.name == "vReflectColor")       writeSized(u, kOneVec4, sizeof(kOneVec4));
+            else if (u.name == "vReflectFresnel")     writeSized(u, kFresnelDef, sizeof(kFresnelDef));
+            else if (u.name == "fGlowBrightness")     writeBytes(u.offset, &kOneFloat, sizeof(kOneFloat));
+            else if (u.name == "fSpeed")              writeBytes(u.offset, &kOneFloat, sizeof(kOneFloat));
+            else if (u.name == "fDelay")              writeBytes(u.offset, &kHalfFloat, sizeof(kHalfFloat));
+            else if (u.name == "fTexRotate")          writeBytes(u.offset, kZeroVec4, sizeof(float));
+            else if (u.name == "vRimAlpha")           writeSized(u, kZeroVec4, sizeof(kZeroVec4));
+            else if (u.name == "vCameraPosition")     writeSized(u, camPosLocal, sh->isPixel ? 12u : 16u);
+            else if (u.name == "vCameraForward")      writeSized(u, camFwdLocal, sizeof(camFwdLocal));
+            else if (u.name == "vCameraRight")        writeSized(u, camRightLocal, sizeof(camRightLocal));
+            else if (u.name == "vCameraUp")           writeSized(u, camUpLocal, sizeof(camUpLocal));
             else if (u.name == "vBones" && vBones64 && numBones > 0) {
                 const uint32_t cnt = std::min(numBones, kMaxGpuBones);
                 writeBytes(u.offset, vBones64, static_cast<size_t>(cnt) * 64u);
@@ -1839,91 +1901,139 @@ void VkContext::WriteMeshUniforms(const VkCompiledShader* sh, const CCameraAbiVi
     }
 }
 
+VkCullModeFlags VkContext::ToVkCullMode(uint8_t k2Cull, bool noCull) noexcept {
+    if (noCull) return VK_CULL_MODE_NONE;
+    switch (k2Cull) {
+    case K2_CULL_BACK:  return VK_CULL_MODE_BACK_BIT;
+    case K2_CULL_FRONT: return VK_CULL_MODE_FRONT_BIT;
+    case K2_CULL_NONE:  return VK_CULL_MODE_NONE;
+    default:            return VK_CULL_MODE_NONE;
+    }
+}
+
 VkDescriptorSet VkContext::GetMeshTexDescriptorSet(const VkCompiledShader* psSh,
-                                                   int32_t texIndex, int32_t norm0Index, int32_t norm1Index) {
+                                                   const MaterialPhaseInfo* matInfo,
+                                                   int32_t overrideDiffIdx,
+                                                   int32_t norm0Index,
+                                                   int32_t norm1Index) {
     if (m_device == VK_NULL_HANDLE || m_meshDescPool == VK_NULL_HANDLE || m_meshTexLayout == VK_NULL_HANDLE) {
         return m_defaultMeshTexSet;
     }
-
-    auto resolveView = [&](int32_t idx, VkImageView fallbackView, int32_t& outIdx) -> VkImageView {
-        if (idx >= 0 && idx < static_cast<int32_t>(m_textures.size())) {
-            const auto& sl = m_textures[idx];
-            if (sl.inUse && sl.type != TEXTURE_CUBE && sl.view != VK_NULL_HANDLE) {
-                outIdx = idx;
-                return sl.view;
-            }
-        }
-        outIdx = -1;
-        return fallbackView;
-    };
 
     const int32_t fallbackN0 = EnsureSolidHelperTexture(
         m_flatNormalRxgbTexId, TEXFMT_NORMALMAP_RXGB, 0x80FF80FFu, {0.5f, 0.5f, 1.0f, 1.0f}, L"$rxgb_flat_n");
     const int32_t fallbackN1 = EnsureSolidHelperTexture(
         m_flatBlackTexId, TEXFMT_NORMALMAP_S, 0xFF000000u, {0.0f, 0.0f, 0.0f, 1.0f}, L"$rxgb_s_black");
-    VkImageView flatN0View = m_defaultWhiteView;
-    if (fallbackN0 >= 0 && fallbackN0 < static_cast<int32_t>(m_textures.size()) && m_textures[fallbackN0].view != VK_NULL_HANDLE) {
-        flatN0View = m_textures[fallbackN0].view;
-    }
-    VkImageView flatN1View = m_defaultWhiteView;
-    if (fallbackN1 >= 0 && fallbackN1 < static_cast<int32_t>(m_textures.size()) && m_textures[fallbackN1].view != VK_NULL_HANDLE) {
-        flatN1View = m_textures[fallbackN1].view;
-    }
 
-    int32_t dIdx = -1, n0Idx = -1, n1Idx = -1;
-    VkImageView vDiff  = resolveView(texIndex, m_defaultWhiteView, dIdx);
-    VkImageView vNorm0 = resolveView((norm0Index >= 0) ? norm0Index : fallbackN0, flatN0View, n0Idx);
-    VkImageView vNorm1 = resolveView((norm1Index >= 0) ? norm1Index : fallbackN1, flatN1View, n1Idx);
+    auto getViewIfValid = [&](int32_t idx, ETextureType reqType) -> VkImageView {
+        if (idx >= 0 && idx < static_cast<int32_t>(m_textures.size())) {
+            const auto& sl = m_textures[idx];
+            if (sl.inUse && sl.type == reqType && sl.view != VK_NULL_HANDLE) {
+                return sl.view;
+            }
+        }
+        return VK_NULL_HANDLE;
+    };
+
+    const VkImageView flatN0View = getViewIfValid(fallbackN0, TEXTURE_2D) ? getViewIfValid(fallbackN0, TEXTURE_2D) : m_defaultWhiteView;
+    const VkImageView flatN1View = getViewIfValid(fallbackN1, TEXTURE_2D) ? getViewIfValid(fallbackN1, TEXTURE_2D) : m_defaultBlackView;
+    const VkSampler meshSmp2D = (m_repeatSampler != VK_NULL_HANDLE) ? m_repeatSampler : m_linearSampler;
+
     const int32_t psId = psSh ? psSh->id : -1;
+    MeshTexComboKey key{};
+    key.psId = psId;
 
-    if (dIdx < 0 && n0Idx < 0 && n1Idx < 0 && psId < 0) {
-        return m_defaultMeshTexSet;
+    std::array<VkImageView, 8> views{};
+    std::array<VkSampler, 8> samplers{};
+    views.fill(m_defaultWhiteView);
+    samplers.fill(meshSmp2D);
+
+    auto findMatTex = [&](const std::string& name, bool allowFallbackTex) -> int32_t {
+        if (!matInfo) return -1;
+        if (const auto* s = matInfo->FindSampler(name.c_str())) {
+            if (s->texIndex >= 0 && s->texIndex < static_cast<int32_t>(m_textures.size())) {
+                if (!m_textures[s->texIndex].isFallback || allowFallbackTex) {
+                    return s->texIndex;
+                }
+            }
+        }
+        return -1;
+    };
+
+    auto assignSlot = [&](uint32_t b, int32_t idx, ETextureType reqType, VkImageView fallbackView, int32_t fallbackSentinel, VkSampler smp) {
+        if (b >= 8u) return;
+        VkImageView v = getViewIfValid(idx, reqType);
+        if (v != VK_NULL_HANDLE) {
+            key.texIds[b] = idx;
+            views[b] = v;
+        } else {
+            key.texIds[b] = fallbackSentinel;
+            views[b] = fallbackView;
+        }
+        samplers[b] = smp;
+    };
+
+    if (psSh && !psSh->samplers.empty()) {
+        for (const auto& sp : psSh->samplers) {
+            if (sp.set != 1u || sp.binding >= 8u) continue;
+            const uint32_t b = sp.binding;
+            if (sp.dim == 3u) { // TextureCube
+                int32_t cIdx = findMatTex(sp.name, false);
+                if (cIdx < 0) cIdx = findMatTex("cube", false);
+                assignSlot(b, cIdx, TEXTURE_CUBE, m_defaultBlackCubeView, -5, m_linearSampler);
+            } else if (sp.dim == 2u) { // Texture3D
+                const int32_t vIdx = findMatTex(sp.name, false);
+                assignSlot(b, vIdx, TEXTURE_VOLUME, m_defaultVolumeView, -6, m_volumeSampler);
+            } else { // Texture2D
+                if (sp.name == "normalmap_1") {
+                    const int32_t n1 = (norm1Index >= 0) ? norm1Index : fallbackN1;
+                    assignSlot(b, n1, TEXTURE_2D, flatN1View, -4, meshSmp2D);
+                } else if (sp.name.rfind("normalmap", 0) == 0) {
+                    const int32_t n0 = (norm0Index >= 0) ? norm0Index : fallbackN0;
+                    assignSlot(b, n0, TEXTURE_2D, flatN0View, -3, meshSmp2D);
+                } else if (sp.name.rfind("diffuse", 0) == 0) {
+                    int32_t dIdx = (sp.name == "diffuse" || sp.name == "diffuse0") ? overrideDiffIdx : findMatTex(sp.name, true);
+                    if (dIdx < 0) dIdx = overrideDiffIdx;
+                    assignSlot(b, dIdx, TEXTURE_2D, m_defaultWhiteView, -1, meshSmp2D);
+                } else if (sp.name.rfind("opacity", 0) == 0) {
+                    int32_t oIdx = findMatTex(sp.name, true);
+                    if (oIdx >= 0 && oIdx < static_cast<int32_t>(m_textures.size()) && m_textures[oIdx].isFallback) {
+                        oIdx = EnsureSolidHelperTexture(
+                            m_transBlackTexId, TEXFMT_A8R8G8B8, 0x00000000u, {0.0f, 0.0f, 0.0f, 0.0f}, L"$transblack_3d_fallback");
+                    }
+                    if (oIdx < 0) oIdx = overrideDiffIdx;
+                    assignSlot(b, oIdx, TEXTURE_2D, m_defaultWhiteView, -1, meshSmp2D);
+                } else {
+                    const int32_t eIdx = findMatTex(sp.name, false);
+                    assignSlot(b, eIdx, TEXTURE_2D, m_defaultBlackView, -2, meshSmp2D);
+                }
+            }
+        }
+    } else {
+        assignSlot(0, overrideDiffIdx, TEXTURE_2D, m_defaultWhiteView, -1, meshSmp2D);
     }
 
-    const uint64_t comboKey =
-        (static_cast<uint64_t>(static_cast<uint32_t>(dIdx + 1)) & 0xFFFFull) |
-        ((static_cast<uint64_t>(static_cast<uint32_t>(n0Idx + 1)) & 0xFFFFull) << 16) |
-        ((static_cast<uint64_t>(static_cast<uint32_t>(n1Idx + 1)) & 0xFFFFull) << 32) |
-        ((static_cast<uint64_t>(static_cast<uint32_t>(psId + 1)) & 0xFFFFull) << 48);
-
-    auto& entry = m_meshTexComboCache[comboKey];
+    auto& entry = m_meshTexComboCache[key];
+    bool needsUpdate = false;
     if (entry.descSet == VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dsai.descriptorPool = m_meshDescPool;
         dsai.descriptorSetCount = 1;
         dsai.pSetLayouts = &m_meshTexLayout;
         if (::vkAllocateDescriptorSets(m_device, &dsai, &entry.descSet) != VK_SUCCESS) {
-            m_meshTexComboCache.erase(comboKey);
+            m_meshTexComboCache.erase(key);
             return m_defaultMeshTexSet;
         }
-        entry.psId = psId;
-        entry.diffuse = dIdx;
-        entry.norm0 = n0Idx;
-        entry.norm1 = n1Idx;
+        needsUpdate = true;
+    } else if (entry.views != views) {
+        needsUpdate = true;
     }
 
-    if (entry.vDiffuse != vDiff || entry.vNorm0 != vNorm0 || entry.vNorm1 != vNorm1 || entry.psId != psId) {
+    if (needsUpdate) {
         VkDescriptorImageInfo imgInfos[8]{};
         VkWriteDescriptorSet imgWrites[8]{};
-        VkImageView views[8] = {
-            vDiff, vDiff, vNorm0, vNorm0, vNorm1,
-            m_defaultWhiteView, m_defaultWhiteView, m_defaultWhiteView
-        };
-        if (psSh && !psSh->samplers.empty()) {
-            for (uint32_t i = 0; i < 8; ++i) views[i] = m_defaultWhiteView;
-            for (const auto& sp : psSh->samplers) {
-                if (sp.set != 1u || sp.binding >= 8u) continue;
-                if (sp.name == "normalmap_1") {
-                    views[sp.binding] = vNorm1;
-                } else if (sp.name.rfind("normalmap", 0) == 0) {
-                    views[sp.binding] = vNorm0;
-                } else if (sp.name.rfind("diffuse", 0) == 0) {
-                    views[sp.binding] = vDiff;
-                }
-            }
-        }
         for (uint32_t i = 0; i < 8; ++i) {
-            imgInfos[i] = {m_linearSampler, views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            imgInfos[i] = {samplers[i], views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             imgWrites[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             imgWrites[i].dstSet = entry.descSet;
             imgWrites[i].dstBinding = i;
@@ -1932,71 +2042,101 @@ VkDescriptorSet VkContext::GetMeshTexDescriptorSet(const VkCompiledShader* psSh,
             imgWrites[i].pImageInfo = &imgInfos[i];
         }
         ::vkUpdateDescriptorSets(m_device, 8, imgWrites, 0, nullptr);
-        entry.psId = psId;
-        entry.vDiffuse = vDiff;
-        entry.vNorm0 = vNorm0;
-        entry.vNorm1 = vNorm1;
+        entry.views = views;
     }
     return entry.descSet;
 }
 
-VkPipeline VkContext::GetOrCreateMeshPipeline(bool skinned, bool texkill, bool depthTest, bool depthWrite,
+VkPipeline VkContext::GetOrCreateMeshPipeline(const VkCompiledShader* vsSh, const VkCompiledShader* psSh,
+                                              bool skinned, bool depthTest, bool depthWrite,
                                               bool blendEnable, uint8_t srcBlend, uint8_t dstBlend,
-                                              bool colorWrite, bool lit) {
-    if (m_device == VK_NULL_HANDLE || m_pipeline3DLayout == VK_NULL_HANDLE || m_renderPass == VK_NULL_HANDLE) {
+                                              bool colorWrite, uint8_t cullMode) {
+    if (m_device == VK_NULL_HANDLE || m_pipeline3DLayout == VK_NULL_HANDLE || m_renderPass == VK_NULL_HANDLE ||
+        !vsSh || vsSh->module == VK_NULL_HANDLE || !psSh || psSh->module == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
-    const bool useSkinned = skinned && (m_meshSkinnedVsMod != VK_NULL_HANDLE);
-    const bool useLit     = lit && (m_meshLitPsMod != VK_NULL_HANDLE);
-    const bool useTexkill = texkill && ((useLit ? m_meshLitTexkillPsMod : m_meshTexkillPsMod) != VK_NULL_HANDLE);
+
     const uint8_t effSrc = blendEnable ? srcBlend : static_cast<uint8_t>(K2_BLEND_ONE);
     const uint8_t effDst = blendEnable ? dstBlend : static_cast<uint8_t>(K2_BLEND_ZERO);
+    const uint8_t effCull = static_cast<uint8_t>(std::clamp<int>(cullMode, 0, 2));
 
-    const uint64_t key =
-        (useSkinned ? 1ull : 0ull) |
-        ((useTexkill ? 1ull : 0ull) << 1) |
-        ((depthWrite ? 1ull : 0ull) << 2) |
-        ((blendEnable ? 1ull : 0ull) << 3) |
-        ((depthTest ? 1ull : 0ull) << 4) |
-        ((colorWrite ? 1ull : 0ull) << 5) |
-        ((useLit ? 1ull : 0ull) << 6) |
+    MeshPipelineKey key{};
+    key.vsId = vsSh->id;
+    key.psId = psSh->id;
+    key.stateBits =
+        (skinned ? 1ull : 0ull) |
+        ((depthWrite ? 1ull : 0ull) << 1) |
+        ((blendEnable ? 1ull : 0ull) << 2) |
+        ((depthTest ? 1ull : 0ull) << 3) |
+        ((colorWrite ? 1ull : 0ull) << 4) |
         (static_cast<uint64_t>(effSrc) << 8) |
-        (static_cast<uint64_t>(effDst) << 16);
+        (static_cast<uint64_t>(effDst) << 16) |
+        (static_cast<uint64_t>(effCull) << 24);
 
     if (auto it = m_meshPipelines.find(key); it != m_meshPipelines.end()) {
         return it->second;
     }
 
-    const VkShaderModule vs = useSkinned ? m_meshSkinnedVsMod : m_meshVsMod;
-    const VkShaderModule ps = useLit
-        ? (useTexkill ? m_meshLitTexkillPsMod : m_meshLitPsMod)
-        : (useTexkill ? m_meshTexkillPsMod : m_meshPsMod);
-    if (vs == VK_NULL_HANDLE || ps == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vs;
+    stages[0].module = vsSh->module;
     stages[0].pName = "VS";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = ps;
+    stages[1].module = psSh->module;
     stages[1].pName = "PS";
 
     VkVertexInputBindingDescription vBind{0, sizeof(Vertex3D), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription vAttrs[6]{
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(Vertex3D, px)},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(Vertex3D, nx)},
-        {2, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(Vertex3D, u)},
-        {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex3D, tx)},
-        {4, 0, VK_FORMAT_R32G32B32A32_SINT,   offsetof(Vertex3D, bidx)},
-        {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex3D, bwgt)},
-    };
+    std::vector<VkVertexInputAttributeDescription> vAttrs;
+    if (!vsSh->inputs.empty()) {
+        vAttrs.reserve(vsSh->inputs.size());
+        for (const auto& inp : vsSh->inputs) {
+            VkVertexInputAttributeDescription attr{};
+            attr.location = inp.location;
+            attr.binding = 0;
+            if (inp.semantic == "POSITION") {
+                attr.format = VK_FORMAT_R32G32B32_SFLOAT;
+                attr.offset = offsetof(Vertex3D, px);
+            } else if (inp.semantic == "NORMAL") {
+                attr.format = VK_FORMAT_R32G32B32_SFLOAT;
+                attr.offset = offsetof(Vertex3D, nx);
+            } else if (inp.semantic == "TEXCOORD" || inp.semantic == "TEXCOORD0") {
+                attr.format = VK_FORMAT_R32G32_SFLOAT;
+                attr.offset = offsetof(Vertex3D, u);
+            } else if (inp.semantic == "TEXCOORD1") {
+                attr.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                attr.offset = offsetof(Vertex3D, tx);
+            } else if (inp.semantic == "TEXCOORD2") {
+                attr.format = VK_FORMAT_R32G32B32A32_SINT;
+                attr.offset = offsetof(Vertex3D, bidx);
+            } else if (inp.semantic == "TEXCOORD3") {
+                attr.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                attr.offset = offsetof(Vertex3D, bwgt);
+            } else {
+                attr.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                attr.offset = offsetof(Vertex3D, tx);
+            }
+            vAttrs.push_back(attr);
+        }
+    } else {
+        vAttrs = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(Vertex3D, px)},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(Vertex3D, nx)},
+            {2, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(Vertex3D, u)},
+            {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex3D, tx)},
+        };
+        if (skinned) {
+            vAttrs.push_back({4, 0, VK_FORMAT_R32G32B32A32_SINT,   offsetof(Vertex3D, bidx)});
+            vAttrs.push_back({5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex3D, bwgt)});
+        }
+    }
+
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vBind;
-    vi.vertexAttributeDescriptionCount = useSkinned ? 6u : 4u;
-    vi.pVertexAttributeDescriptions = vAttrs;
+    vi.vertexAttributeDescriptionCount = static_cast<uint32_t>(vAttrs.size());
+    vi.pVertexAttributeDescriptions = vAttrs.data();
 
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2007,7 +2147,7 @@ VkPipeline VkContext::GetOrCreateMeshPipeline(bool skinned, bool texkill, bool d
 
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.cullMode = ToVkCullMode(effCull, false);
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
 
@@ -2230,23 +2370,21 @@ void VkContext::RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam) {
     }
 
     struct PreparedSubmesh {
-        uint32_t drawIdx = 0;
-        uint32_t meshIdx = 0;
-        int32_t  texIndex = -1;
-        int32_t  normalTexIndex = -1;
-        int32_t  normalSpecTexIndex = -1;
-        float    specLevel = 1.0f;
-        float    glossiness = 16.0f;
-        float    diffuseColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        uint32_t matFlags = 0;
-        uint8_t  srcBlend = K2_BLEND_ONE;
-        uint8_t  dstBlend = K2_BLEND_ZERO;
-        bool     texkill = false;
-        bool     blendEnable = false;
-        bool     depthTest = true;
-        bool     depthWrite = true;
-        bool     colorWrite = true;
-        bool     lit = false;
+        uint32_t          drawIdx = 0;
+        uint32_t          meshIdx = 0;
+        ResHandle         hMat = 0xffffffffu;
+        int32_t           texIndex = -1;
+        MaterialPhaseInfo matInfo{};
+        uint32_t          matFlags = 0;
+        uint8_t           srcBlend = K2_BLEND_ONE;
+        uint8_t           dstBlend = K2_BLEND_ZERO;
+        uint8_t           cullMode = K2_CULL_NONE;
+        bool              texkill = false;
+        bool              blendEnable = false;
+        bool              depthTest = true;
+        bool              depthWrite = true;
+        bool              colorWrite = true;
+        bool              lit = false;
     };
     std::vector<PreparedSubmesh> opaqueSubs;
     std::vector<PreparedSubmesh> transSubs;
@@ -2284,32 +2422,28 @@ void VkContext::RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam) {
                 PreparedSubmesh psSub{};
                 psSub.drawIdx = di;
                 psSub.meshIdx = mi;
+                psSub.hMat = hMat;
                 psSub.texIndex = draw.texIndex;
 
-                MaterialPhaseInfo matInfo{};
                 if (hMat != 0 && hMat != 0xffffffffu) {
-                    g_k2.ResolveMaterialPhasePass(hMat, 0, passIdx, matInfo);
+                    g_k2.ResolveMaterialPhasePass(hMat, 0, passIdx, psSub.matInfo, cam ? cam->fTime : 0.0f);
                 }
-                if (psSub.texIndex < 0 && matInfo.valid) {
-                    psSub.texIndex = matInfo.diffuseTexIndex;
+                if (psSub.texIndex < 0 && psSub.matInfo.valid) {
+                    psSub.texIndex = psSub.matInfo.diffuseTexIndex;
                 }
-                if (matInfo.valid) {
-                    if ((matInfo.flags & K2_PHASE_REFRACTIVE) != 0) {
+                if (psSub.matInfo.valid) {
+                    if ((psSub.matInfo.flags & K2_PHASE_REFRACTIVE) != 0) {
                         continue;
                     }
-                    psSub.matFlags = static_cast<uint32_t>(matInfo.flags);
-                    psSub.normalTexIndex = matInfo.normalTexIndex;
-                    psSub.normalSpecTexIndex = matInfo.normalSpecTexIndex;
-                    psSub.specLevel = matInfo.specularLevel;
-                    psSub.glossiness = matInfo.glossiness;
-                    std::memcpy(psSub.diffuseColor, matInfo.diffuseColor, sizeof(psSub.diffuseColor));
-                    psSub.texkill = (matInfo.flags & 0x04) != 0;
-                    psSub.blendEnable = (matInfo.flags & 0x02) != 0;
-                    psSub.depthWrite = (matInfo.flags & 0x08) != 0;
-                    psSub.colorWrite = (matInfo.flags & 0x400) != 0;
+                    psSub.matFlags = static_cast<uint32_t>(psSub.matInfo.flags);
+                    psSub.cullMode = static_cast<uint8_t>(std::clamp(psSub.matInfo.cullMode, 0, 2));
+                    psSub.texkill = (psSub.matInfo.flags & 0x04) != 0;
+                    psSub.blendEnable = (psSub.matInfo.flags & 0x02) != 0;
+                    psSub.depthWrite = (psSub.matInfo.flags & 0x08) != 0;
+                    psSub.colorWrite = (psSub.matInfo.flags & 0x400) != 0;
                     if (psSub.blendEnable) {
-                        psSub.srcBlend = static_cast<uint8_t>(std::clamp(matInfo.srcBlend, 0, 9));
-                        psSub.dstBlend = static_cast<uint8_t>(std::clamp(matInfo.dstBlend, 0, 9));
+                        psSub.srcBlend = static_cast<uint8_t>(std::clamp(psSub.matInfo.srcBlend, 0, 9));
+                        psSub.dstBlend = static_cast<uint8_t>(std::clamp(psSub.matInfo.dstBlend, 0, 9));
                     }
                 } else if (passIdx > 0u) {
                     continue;
@@ -2317,17 +2451,17 @@ void VkContext::RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam) {
                 if (draw.entFlags & K2_SCENEENT_NO_ALPHATEST) psSub.texkill = false;
                 if (draw.entFlags & K2_SCENEENT_NO_ZWRITE)    psSub.depthWrite = false;
                 if (draw.entFlags & K2_SCENEENT_NO_ZTEST)     psSub.depthTest = false;
-                if ((draw.alwaysBlend || (draw.color.w * psSub.diffuseColor[3]) < 0.999f) && !psSub.blendEnable && psSub.colorWrite) {
+                if ((draw.alwaysBlend || (draw.color.w * psSub.matInfo.diffuseColor[3]) < 0.999f) && !psSub.blendEnable && psSub.colorWrite) {
                     psSub.blendEnable = true;
                     psSub.srcBlend = K2_BLEND_SRC_ALPHA;
                     psSub.dstBlend = K2_BLEND_ONE_MINUS_SRC_ALPHA;
                 }
                 const bool noLighting = (draw.entFlags & K2_SCENEENT_NO_LIGHTING) != 0 || (psSub.matFlags & 0x80u) != 0;
-                const bool additiveGlow = (psSub.blendEnable && psSub.dstBlend == K2_BLEND_ONE && psSub.normalTexIndex < 0);
-                psSub.lit = !noLighting && !additiveGlow && psSub.colorWrite && (m_meshLitPsMod != VK_NULL_HANDLE);
+                const bool additiveGlow = (psSub.blendEnable && psSub.dstBlend == K2_BLEND_ONE && psSub.matInfo.normalTexIndex < 0);
+                psSub.lit = !noLighting && !additiveGlow && psSub.colorWrite;
 
-                if (psSub.blendEnable) transSubs.push_back(psSub);
-                else opaqueSubs.push_back(psSub);
+                if (psSub.blendEnable) transSubs.push_back(std::move(psSub));
+                else opaqueSubs.push_back(std::move(psSub));
             }
         }
     }
@@ -2364,10 +2498,11 @@ void VkContext::RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam) {
             const wchar_t* mp = (d.modelIndex >= 0 && d.modelIndex < static_cast<int32_t>(m_models.size()) && !m_models[d.modelIndex].modelPath.empty())
                 ? m_models[d.modelIndex].modelPath.c_str() : L"?";
             const CIModelAbiView* skelMdl = g_k2.GetSkeletonModelData(d.skeleton);
-            wchar_t emsg[384]{};
-            ::swprintf_s(emsg, L"StoreEnt#%u[%u] mdl=%ls flags=0x%x hSkin=0x%x single=%u sc=%.2f col=(%.2f,%.2f,%.2f,%.2f) ang=(%.0f,%.0f,%.0f) skel=%p skelMdl=%p mdlData=%p cmap=%p",
+            wchar_t emsg[416]{};
+            ::swprintf_s(emsg, L"StoreEnt#%u[%u] mdl=%ls flags=0x%x hSkin=0x%x single=%u sc=%.2f col=(%.2f,%.2f,%.2f,%.2f) tcol=(%.2f,%.2f,%.2f,%.2f) ang=(%.0f,%.0f,%.0f) skel=%p skelMdl=%p mdlData=%p cmap=%p",
                          diagSeq, di, mp, d.entFlags, d.hSkin, d.singleMaterial ? 1u : 0u, d.scale,
                          d.color.x, d.color.y, d.color.z, d.color.w,
+                         d.teamcolor.x, d.teamcolor.y, d.teamcolor.z, d.teamcolor.w,
                          d.angle.x, d.angle.y, d.angle.z, d.skeleton, skelMdl, d.modelData, d.customMapping);
             g_k2.LogInfo(emsg);
         }
@@ -2516,42 +2651,89 @@ void VkContext::RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam) {
         }
 
         if (logDiag && diagIdx < 24u) {
-            wchar_t dmsg[640]{};
+            wchar_t dmsg[768]{};
             const wchar_t* pathPtr = mdl.modelPath.empty() ? L"?" : mdl.modelPath.c_str();
+            const wchar_t* vsPtr = item.matInfo.vsName.empty() ? L"-" : item.matInfo.vsName.c_str();
+            const wchar_t* psPtr = item.matInfo.psName.empty() ? L"-" : item.matInfo.psName.c_str();
             const VkTextureSlot* ts = (item.texIndex >= 0 && item.texIndex < static_cast<int32_t>(m_textures.size()))
                 ? &m_textures[item.texIndex] : nullptr;
             ::swprintf_s(dmsg,
-                         L"StoreSub#%u[%u] d=%u mdl=%ls mi=%u mode=%d flg=0x%x verts=%u blink=%d activeB=%zu/%u skelB=%u over72=%u zeroW=%u zeroAxis=%u badSkel=%u hidB=%u maxBT=%.1f matF=0x%x src=%u dst=%u tk=%u bl=%u dt=%u dw=%u cw=%u lit=%u norm=%d:%d tex=%d->%d(%ux%u fb=%u '%ls')",
-                         diagSeq, diagIdx, item.drawIdx, pathPtr, item.meshIdx,
+                         L"StoreSub#%u[%u] d=%u mdl=%ls mi=%u vs=%ls ps=%ls cull=%u mode=%d flg=0x%x verts=%u blink=%d activeB=%zu/%u skelB=%u over72=%u zeroW=%u matF=0x%x src=%u dst=%u tk=%u bl=%u dt=%u dw=%u cw=%u lit=%u norm=%d:%d tex=%d->%d(%ux%u fb=%u '%ls')",
+                         diagSeq, diagIdx, item.drawIdx, pathPtr, item.meshIdx, vsPtr, psPtr,
+                         static_cast<uint32_t>(item.cullMode),
                          mesh.meshMode, mesh.meshFlags, mesh.vertexCount,
                          mesh.bonelink, mesh.boneRemap.size(), activeBones,
                          skelValid ? skel->numBones : 0u,
-                         mesh.over72Verts, mesh.zeroWeightVerts, zeroAxisBones, badSkelBones, hiddenBones, maxBoneTrans,
+                         mesh.over72Verts, mesh.zeroWeightVerts,
                          item.matFlags, item.srcBlend, item.dstBlend,
                          item.texkill ? 1u : 0u, item.blendEnable ? 1u : 0u,
                          item.depthTest ? 1u : 0u, item.depthWrite ? 1u : 0u,
                          item.colorWrite ? 1u : 0u, item.lit ? 1u : 0u,
-                         item.normalTexIndex, item.normalSpecTexIndex,
+                         item.matInfo.normalTexIndex, item.matInfo.normalSpecTexIndex,
                          item.texIndex, effectiveTexIndex,
                          ts ? ts->width : 0u, ts ? ts->height : 0u, ts ? (ts->isFallback ? 1u : 0u) : 0u,
                          (ts && !ts->debugPath.empty()) ? ts->debugPath.c_str() : L"-");
             g_k2.LogInfo(dmsg);
         }
 
-        const bool useLitShader = item.lit && (psLitSh != nullptr) && (m_meshLitPsMod != VK_NULL_HANDLE);
-        const bool useTexkillShader = item.texkill &&
-            (useLitShader ? (psLitTexkillSh != nullptr && m_meshLitTexkillPsMod != VK_NULL_HANDLE)
-                          : (psTexkillSh != nullptr && m_meshTexkillPsMod != VK_NULL_HANDLE));
+        const VkCompiledShader* vsToUse = nullptr;
+        const VkCompiledShader* psToUse = nullptr;
+        bool unlitUsingLitShader = false;
+        if (m_shaders) {
+            if (!item.matInfo.vsName.empty()) {
+                const int32_t matVsIdx = useSkinned
+                    ? m_shaders->CompileBuiltinOrFileWithDefines(
+                          item.matInfo.vsName, false, L"#skinned72",
+                          {L"-DNUM_BONES=72", L"-DNUM_BONE_WEIGHTS=4",
+                           L"-DTEXCOORD_BONEINDEX=TEXCOORD2", L"-DTEXCOORD_BONEWEIGHT=TEXCOORD3"})
+                    : m_shaders->CompileBuiltinOrFile(item.matInfo.vsName, false);
+                if (const auto* s = m_shaders->GetShaderSlot(matVsIdx, false); s && s->module != VK_NULL_HANDLE) {
+                    vsToUse = s;
+                }
+            }
+            if (!item.matInfo.psName.empty()) {
+                const std::wstring tkDef = item.texkill ? L"-DTEXKILL=1" : L"-DTEXKILL=0";
+                const std::wstring tkSuf = item.texkill ? L"_rxgb1_tk1" : L"_rxgb1_tk0";
+                const int32_t matPsIdx = m_shaders->CompileBuiltinOrFileWithDefines(
+                    item.matInfo.psName, true,
+                    std::wstring(L"#lit") + (item.lit ? L"1" : L"0") + tkSuf,
+                    {item.lit ? L"-DLIGHTING=1" : L"-DLIGHTING=0", L"-DRXGB_NORMALMAP=1", tkDef},
+                    !item.lit);
+                if (const auto* s = m_shaders->GetShaderSlot(matPsIdx, true); s && s->module != VK_NULL_HANDLE) {
+                    psToUse = s;
+                } else if (!item.lit) {
+                    // Some enviromap/reflection shaders lack LIGHTING=0 guards; compile lit=1 with ambient=(1,1,1).
+                    const int32_t litPsIdx = m_shaders->CompileBuiltinOrFileWithDefines(
+                        item.matInfo.psName, true, std::wstring(L"#lit1") + tkSuf,
+                        {L"-DLIGHTING=1", L"-DRXGB_NORMALMAP=1", tkDef});
+                    if (const auto* s2 = m_shaders->GetShaderSlot(litPsIdx, true); s2 && s2->module != VK_NULL_HANDLE) {
+                        psToUse = s2;
+                        unlitUsingLitShader = true;
+                    }
+                }
+            }
+        }
+        if (!vsToUse || vsToUse->module == VK_NULL_HANDLE) {
+            vsToUse = useSkinned ? vsSkinnedSh : vsStaticSh;
+        }
+        if (!psToUse || psToUse->module == VK_NULL_HANDLE) {
+            const bool useLitFallback = item.lit && (psLitSh != nullptr) && (m_meshLitPsMod != VK_NULL_HANDLE);
+            const bool useTexkillFallback = item.texkill &&
+                (useLitFallback ? (psLitTexkillSh != nullptr && m_meshLitTexkillPsMod != VK_NULL_HANDLE)
+                                : (psTexkillSh != nullptr && m_meshTexkillPsMod != VK_NULL_HANDLE));
+            psToUse = useLitFallback
+                ? (useTexkillFallback ? psLitTexkillSh : psLitSh)
+                : (useTexkillFallback ? psTexkillSh : psSh);
+        }
+
+        const bool camNoCull = (cam && (cam->iFlags & K2_CAM_NO_CULL) != 0);
+        const uint8_t effCull = camNoCull ? static_cast<uint8_t>(K2_CULL_NONE) : item.cullMode;
         VkPipeline targetPipe = GetOrCreateMeshPipeline(
-            useSkinned, useTexkillShader, item.depthTest, item.depthWrite,
-            item.blendEnable, item.srcBlend, item.dstBlend, item.colorWrite, useLitShader);
+            vsToUse, psToUse, useSkinned, item.depthTest, item.depthWrite,
+            item.blendEnable, item.srcBlend, item.dstBlend, item.colorWrite, effCull);
         if (targetPipe == VK_NULL_HANDLE) {
             targetPipe = useSkinned ? m_pipeline3DMeshSkinned : m_pipeline3DMesh;
         }
-        const VkCompiledShader* vsToUse = useSkinned ? vsSkinnedSh : vsStaticSh;
-        const VkCompiledShader* psToUse = useLitShader
-            ? (useTexkillShader ? psLitTexkillSh : psLitSh)
-            : (useTexkillShader ? psTexkillSh : psSh);
         if (targetPipe != lastPipe) {
             ::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipe);
             lastPipe = targetPipe;
@@ -2563,10 +2745,53 @@ void VkContext::RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam) {
         const uint32_t psOff = psSlice * m_ubo3DSliceBytes;
         ++m_frameUbo3DCursor;
 
+        static auto isBuiltinUniform = [](const std::string& n) -> bool {
+            return n == "mWorldViewProj" || n == "mWorldViewOffset" || n == "mWorldView" ||
+                   n == "mViewProj" || n == "mWorld" || n == "mView" || n == "mProj" ||
+                   n == "mWorldRotate" || n == "mWorldInverseRotate" || n == "mWorldViewRotate" ||
+                   n == "fTime" || n == "vViewUp" || n == "vSunPositionWorld" || n == "vSunPositionView" ||
+                   n == "vAmbient" || n == "vSunColor" || n == "vDiffuseColor" || n == "vObjectColor" ||
+                   n == "vColor" || n == "vSpec" || n == "fReflect" ||
+                   n == "vCameraPosition" || n == "vCameraForward" || n == "vCameraRight" ||
+                   n == "vCameraUp" || n == "vBones";
+        };
+        std::vector<CustomUniformParam> customParams;
+        if (item.hMat != 0 && item.hMat != 0xffffffffu) {
+            const float paramTime = cam ? cam->fTime : 0.0f;
+            auto collectFrom = [&](const VkCompiledShader* sh) {
+                if (!sh) return;
+                for (const auto& u : sh->uniforms) {
+                    if (isBuiltinUniform(u.name)) continue;
+                    bool dup = false;
+                    for (const auto& existing : customParams) {
+                        if (existing.name == u.name) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    CustomUniformParam cp{};
+                    int dims = 0;
+                    if (g_k2.QueryMaterialParameter(item.hMat, u.name.c_str(), paramTime, cp.values, dims)) {
+                        cp.name = u.name;
+                        cp.dims = static_cast<uint8_t>(dims);
+                        customParams.push_back(std::move(cp));
+                    }
+                }
+            };
+            collectFrom(vsToUse);
+            collectFrom(psToUse);
+        }
+
         SceneLightingParams subLighting = frameLighting;
-        subLighting.specLevel = item.specLevel;
-        subLighting.glossiness = item.glossiness;
-        std::memcpy(subLighting.diffuseColor, item.diffuseColor, sizeof(subLighting.diffuseColor));
+        subLighting.specLevel = item.matInfo.specularLevel;
+        subLighting.glossiness = item.matInfo.glossiness;
+        subLighting.reflect = item.matInfo.reflect;
+        subLighting.lightingEnabled = item.lit || !unlitUsingLitShader;
+        std::memcpy(subLighting.diffuseColor, item.matInfo.diffuseColor, sizeof(subLighting.diffuseColor));
+        subLighting.teamColor[0] = draw.teamcolor.x;
+        subLighting.teamColor[1] = draw.teamcolor.y;
+        subLighting.teamColor[2] = draw.teamcolor.z;
+        subLighting.teamColor[3] = draw.teamcolor.w;
+        subLighting.customParams = customParams.empty() ? nullptr : &customParams;
+
         WriteMeshUniforms(vsToUse, cam, subWorld, draw.color, m_ubo3DMapped + vsOff,
                           useSkinned ? vBonesBuf : nullptr, activeBones, &subLighting);
         WriteMeshUniforms(psToUse, cam, subWorld, draw.color, m_ubo3DMapped + psOff,
@@ -2577,7 +2802,8 @@ void VkContext::RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam) {
                                   0, 1, &m_ubo3DDescSet, 2, dynOffs);
 
         VkDescriptorSet texSet = GetMeshTexDescriptorSet(
-            psToUse, effectiveTexIndex, item.normalTexIndex, item.normalSpecTexIndex);
+            psToUse, item.matInfo.valid ? &item.matInfo : nullptr,
+            effectiveTexIndex, item.matInfo.normalTexIndex, item.matInfo.normalSpecTexIndex);
         if (texSet != lastTexSet && texSet != VK_NULL_HANDLE) {
             ::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline3DLayout,
                                       1, 1, &texSet, 0, nullptr);
@@ -3077,6 +3303,7 @@ void VkContext::RenderScene(CCamera& camera) {
             dcmd.modelIndex = slotId;
             std::memcpy(dcmd.world, worldMat, sizeof(worldMat));
             dcmd.color = col;
+            dcmd.teamcolor = ent.teamcolor;
             dcmd.texIndex = -1;
             dcmd.hRes = ent.hRes;
             dcmd.hSkin = ent.hSkin;
@@ -4565,7 +4792,7 @@ int VkContext::RegisterTexture(CTextureAbiView* tex) {
             solid = (path.find(L"invis") != std::wstring::npos) ? 0x00000000u : 0xff000000u;
             avg = (solid == 0u) ? CVec4f{0.0f, 0.0f, 0.0f, 0.0f} : CVec4f{0.0f, 0.0f, 0.0f, 1.0f};
         } else if (path == L"$flat" || path == L"$invis_n") {
-            solid = 0xffff8080u;
+            solid = 0x80FF80FFu;
             avg = {0.5f, 0.5f, 1.0f, 1.0f};
         }
         if (tex->eType == TEXTURE_CUBE) {

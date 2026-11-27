@@ -261,13 +261,22 @@ std::string VkShaderCompiler::NormalizeSm3ToSpirvHlsl(const std::string& expande
         "#define tex2Dproj(s, uv) (s).Sample(s##__smp, (uv).xy / (uv).w)\n"
         "#define texCUBE(s, uvw) (s).Sample(s##__smp, (uvw))\n"
         "#define texCUBElod(s, uv) (s).SampleLevel(s##__smp, (uv).xyz, (uv).w)\n"
-        "#define tex3D(s, uvw) (s).Sample(s##__smp, (uvw))\n";
+        "#define tex3D(s, uvw) (s).Sample(s##__smp, (uvw))\n"
+        "float  hon_smoothstep(float a, float b, float x) { float d = b - a; float t = saturate((x - a) / ((d >= 0.0f) ? max(d, 1e-6f) : min(d, -1e-6f))); return t * t * (3.0f - 2.0f * t); }\n"
+        "float2 hon_smoothstep(float2 a, float2 b, float2 x) { float2 d = b - a; float2 sd = float2(d.x >= 0.0f ? max(d.x, 1e-6f) : min(d.x, -1e-6f), d.y >= 0.0f ? max(d.y, 1e-6f) : min(d.y, -1e-6f)); float2 t = saturate((x - a) / sd); return t * t * (3.0f - 2.0f * t); }\n"
+        "float3 hon_smoothstep(float3 a, float3 b, float3 x) { return float3(hon_smoothstep(a.x, b.x, x.x), hon_smoothstep(a.y, b.y, x.y), hon_smoothstep(a.z, b.z, x.z)); }\n"
+        "float4 hon_smoothstep(float4 a, float4 b, float4 x) { return float4(hon_smoothstep(a.x, b.x, x.x), hon_smoothstep(a.y, b.y, x.y), hon_smoothstep(a.z, b.z, x.z), hon_smoothstep(a.w, b.w, x.w)); }\n"
+        "float2 hon_smoothstep(float a, float b, float2 x) { return hon_smoothstep(float2(a, a), float2(b, b), x); }\n"
+        "float3 hon_smoothstep(float a, float b, float3 x) { return hon_smoothstep(float3(a, a, a), float3(b, b, b), x); }\n"
+        "float4 hon_smoothstep(float a, float b, float4 x) { return hon_smoothstep(float4(a, a, a, a), float4(b, b, b, b), x); }\n"
+        "#define smoothstep hon_smoothstep\n";
     return std::string(kMacros) + smpOut.str();
 }
 
 bool VkShaderCompiler::CompileHoNShaderToSpirv(const std::wstring& shaderPath, bool isPixel,
                                                std::vector<uint32_t>& outSpirv,
-                                               const std::vector<std::wstring>& extraDefines) const {
+                                               const std::vector<std::wstring>& extraDefines,
+                                               bool quiet) const {
     std::wstring fullPath, rootDir;
     if (!FindShaderFile(shaderPath, isPixel, fullPath, rootDir)) return false;
 
@@ -276,13 +285,14 @@ bool VkShaderCompiler::CompileHoNShaderToSpirv(const std::wstring& shaderPath, b
 
     const std::string hlsl = NormalizeSm3ToSpirvHlsl(expanded, isPixel);
     return CompileHlslToSpirv(hlsl, isPixel ? L"ps_6_0" : L"vs_6_0",
-                              isPixel ? L"PS" : L"VS", isPixel, outSpirv, extraDefines);
+                              isPixel ? L"PS" : L"VS", isPixel, outSpirv, extraDefines, quiet);
 }
 
 bool VkShaderCompiler::CompileHlslToSpirv(const std::string& hlslSource, const wchar_t* targetProfile,
                                             const wchar_t* entryPoint, bool shiftPSGlobals,
                                             std::vector<uint32_t>& outSpirv,
-                                            const std::vector<std::wstring>& extraDefines) const {
+                                            const std::vector<std::wstring>& extraDefines,
+                                            bool quiet) const {
     if (!m_hDxc) return false;
     auto pfnCreate = reinterpret_cast<DxcCreateInstanceProc>(::GetProcAddress(m_hDxc, "DxcCreateInstance"));
     if (!pfnCreate) return false;
@@ -314,7 +324,17 @@ bool VkShaderCompiler::CompileHlslToSpirv(const std::string& hlslSource, const w
         L"-DFOG_OF_WAR=0",
         L"-DNUM_POINT_LIGHTS=0",
         L"-DTEXCOORDS=1",
+        L"-DGROUND_AMBIENT=0",
     };
+    if (!hasExtraDefPrefix(L"-DNUM_BONE_WEIGHTS=")) {
+        args.push_back(L"-DNUM_BONE_WEIGHTS=4");
+    }
+    if (!hasExtraDefPrefix(L"-DTEXCOORD_BONEINDEX=")) {
+        args.push_back(L"-DTEXCOORD_BONEINDEX=TEXCOORD2");
+    }
+    if (!hasExtraDefPrefix(L"-DTEXCOORD_BONEWEIGHT=")) {
+        args.push_back(L"-DTEXCOORD_BONEWEIGHT=TEXCOORD3");
+    }
     if (!hasExtraDefPrefix(L"-DTEXKILL=")) {
         args.push_back(L"-DTEXKILL=0");
     }
@@ -355,6 +375,21 @@ bool VkShaderCompiler::CompileHlslToSpirv(const std::string& hlslSource, const w
                 }
                 spvBlob->Release();
             }
+        } else if (!quiet) {
+            IDxcBlobUtf8* errBlob = nullptr;
+            if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errBlob), nullptr)) && errBlob) {
+                const char* errTxt = errBlob->GetStringPointer();
+                if (errTxt && *errTxt) {
+                    std::string clip(errTxt, std::min<size_t>(errBlob->GetStringLength(), 280u));
+                    wchar_t werr[384]{};
+                    ::swprintf_s(werr, L"DXC compile failed (%ls/%ls): %S",
+                                 targetProfile ? targetProfile : L"?",
+                                 entryPoint ? entryPoint : L"?",
+                                 clip.c_str());
+                    g_k2.LogWarning(werr);
+                }
+                errBlob->Release();
+            }
         }
         result->Release();
     }
@@ -365,13 +400,16 @@ bool VkShaderCompiler::CompileHlslToSpirv(const std::string& hlslSource, const w
 void VkShaderCompiler::ReflectSpirv(const std::vector<uint32_t>& spirv, VkCompiledShader& outMeta) {
     outMeta.uniforms.clear();
     outMeta.samplers.clear();
+    outMeta.inputs.clear();
     outMeta.globalsSize = 0;
     if (spirv.size() < 5 || spirv[0] != 0x07230203u) return;
 
     std::unordered_map<uint32_t, std::string> names;
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> memberNames;
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, uint32_t>> memberOffsets;
-    std::unordered_map<uint32_t, uint32_t> decSet, decBinding, ptrElemType, varPtrType;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> structMemberTypes;
+    std::unordered_map<uint32_t, uint32_t> decSet, decBinding, decLocation, ptrElemType, varPtrType, inputVarPtrType;
+    std::unordered_map<uint32_t, uint32_t> imgDim, sampledImgType, typeByteSize;
 
     auto readStr = [&](size_t wordOff, size_t maxWord) -> std::string {
         if (wordOff >= maxWord) return {};
@@ -403,14 +441,29 @@ void VkShaderCompiler::ReflectSpirv(const std::vector<uint32_t>& spirv, VkCompil
         } else if (op == 6 && wc >= 4) { // OpMemberName
             memberNames[spirv[i + 1]][spirv[i + 2]] = readStr(i + 3, i + wc);
         } else if (op == 71 && wc >= 4) { // OpDecorate
-            if (spirv[i + 2] == 33) decBinding[spirv[i + 1]] = spirv[i + 3];
+            if (spirv[i + 2] == 30) decLocation[spirv[i + 1]] = spirv[i + 3];
+            else if (spirv[i + 2] == 33) decBinding[spirv[i + 1]] = spirv[i + 3];
             else if (spirv[i + 2] == 34) decSet[spirv[i + 1]] = spirv[i + 3];
         } else if (op == 72 && wc >= 5) { // OpMemberDecorate
             if (spirv[i + 3] == 35) memberOffsets[spirv[i + 1]][spirv[i + 2]] = spirv[i + 4];
+        } else if ((op == 21 || op == 22) && wc >= 3) { // OpTypeInt / OpTypeFloat
+            typeByteSize[spirv[i + 1]] = spirv[i + 2] / 8u;
+        } else if (op == 23 && wc >= 4) { // OpTypeVector
+            const uint32_t elemSz = typeByteSize.count(spirv[i + 2]) ? typeByteSize[spirv[i + 2]] : 4u;
+            typeByteSize[spirv[i + 1]] = spirv[i + 3] * elemSz;
+        } else if (op == 25 && wc >= 4) { // OpTypeImage
+            imgDim[spirv[i + 1]] = spirv[i + 3];
+        } else if (op == 27 && wc >= 3) { // OpTypeSampledImage
+            sampledImgType[spirv[i + 1]] = spirv[i + 2];
+        } else if (op == 30 && wc >= 2) { // OpTypeStruct
+            std::vector<uint32_t> mtypes;
+            for (uint32_t k = 2; k < wc; ++k) mtypes.push_back(spirv[i + k]);
+            structMemberTypes[spirv[i + 1]] = std::move(mtypes);
         } else if (op == 32 && wc >= 4) { // OpTypePointer
             ptrElemType[spirv[i + 1]] = spirv[i + 3];
         } else if (op == 59 && wc >= 4) { // OpVariable
-            if (spirv[i + 3] == 0) varPtrType[spirv[i + 2]] = spirv[i + 1];        // UniformConstant
+            if (spirv[i + 3] == 0) varPtrType[spirv[i + 2]] = spirv[i + 1];             // UniformConstant
+            else if (spirv[i + 3] == 1) inputVarPtrType[spirv[i + 2]] = spirv[i + 1];   // Input
             else if (spirv[i + 3] == 2) uniformVarPtrType[spirv[i + 2]] = spirv[i + 1]; // Uniform ($Globals)
         }
         i += wc;
@@ -427,10 +480,20 @@ void VkShaderCompiler::ReflectSpirv(const std::vector<uint32_t>& spirv, VkCompil
     if (globalsStructId != 0) {
         const auto& mOffs = memberOffsets[globalsStructId];
         const auto& mNms = memberNames[globalsStructId];
+        const auto itTypes = structMemberTypes.find(globalsStructId);
         uint32_t maxOff = 0;
         for (const auto& [idx, off] : mOffs) {
             auto itN = mNms.find(idx);
-            if (itN != mNms.end()) outMeta.uniforms.push_back({itN->second, off});
+            if (itN != mNms.end()) {
+                uint32_t sz = 0;
+                if (itTypes != structMemberTypes.end() && idx < itTypes->second.size()) {
+                    const uint32_t tid = itTypes->second[idx];
+                    if (auto itSz = typeByteSize.find(tid); itSz != typeByteSize.end()) {
+                        sz = itSz->second;
+                    }
+                }
+                outMeta.uniforms.push_back({itN->second, off, sz});
+            }
             if (off > maxOff) maxOff = off;
         }
         outMeta.globalsSize = AlignUp(maxOff + 64u, 16u);
@@ -442,11 +505,33 @@ void VkShaderCompiler::ReflectSpirv(const std::vector<uint32_t>& spirv, VkCompil
         if (itB != decBinding.end() && itN != names.end()) {
             const uint32_t setIdx = decSet.count(varId) ? decSet[varId] : 0u;
             if (itN->second.find("__smp") == std::string::npos) {
-                outMeta.samplers.push_back({itN->second, setIdx, itB->second});
+                uint8_t dim = 1;
+                if (auto itE = ptrElemType.find(ptrId); itE != ptrElemType.end()) {
+                    uint32_t tid = itE->second;
+                    if (auto itS = sampledImgType.find(tid); itS != sampledImgType.end()) tid = itS->second;
+                    if (auto itD = imgDim.find(tid); itD != imgDim.end()) {
+                        if (itD->second == 2u) dim = 2;      // 3D
+                        else if (itD->second == 3u) dim = 3; // Cube
+                    }
+                }
+                outMeta.samplers.push_back({itN->second, setIdx, itB->second, dim});
             }
         }
-        (void)ptrId;
     }
+
+    for (const auto& [varId, ptrId] : inputVarPtrType) {
+        (void)ptrId;
+        auto itL = decLocation.find(varId);
+        auto itN = names.find(varId);
+        if (itL != decLocation.end() && itN != names.end()) {
+            std::string sem = itN->second;
+            if (sem.rfind("in.var.", 0) == 0) sem.erase(0, 7);
+            for (char& c : sem) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            outMeta.inputs.push_back({itL->second, std::move(sem)});
+        }
+    }
+    std::sort(outMeta.inputs.begin(), outMeta.inputs.end(),
+              [](const ShaderInputAttr& a, const ShaderInputAttr& b) { return a.location < b.location; });
 }
 
 int32_t VkShaderCompiler::CompileBuiltinOrFile(const std::wstring& relPath, bool isPixel) {
@@ -455,7 +540,8 @@ int32_t VkShaderCompiler::CompileBuiltinOrFile(const std::wstring& relPath, bool
 
 int32_t VkShaderCompiler::CompileBuiltinOrFileWithDefines(const std::wstring& relPath, bool isPixel,
                                                           const std::wstring& cacheSuffix,
-                                                          const std::vector<std::wstring>& extraDefines) {
+                                                          const std::vector<std::wstring>& extraDefines,
+                                                          bool quiet) {
     auto& cache = isPixel ? m_psCache : m_vsCache;
     auto& vec = isPixel ? m_psShaders : m_vsShaders;
     const std::wstring key = ToLowerW(relPath + cacheSuffix);
@@ -469,7 +555,7 @@ int32_t VkShaderCompiler::CompileBuiltinOrFileWithDefines(const std::wstring& re
     slot.path = relPath;
     slot.globalsBinding = isPixel ? 1u : 0u;
 
-    if (CompileHoNShaderToSpirv(relPath, isPixel, slot.spirv, extraDefines) && m_device != VK_NULL_HANDLE) {
+    if (CompileHoNShaderToSpirv(relPath, isPixel, slot.spirv, extraDefines, quiet) && m_device != VK_NULL_HANDLE) {
         ReflectSpirv(slot.spirv, slot);
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = slot.spirv.size() * sizeof(uint32_t);
@@ -485,7 +571,9 @@ int32_t VkShaderCompiler::CompileBuiltinOrFileWithDefines(const std::wstring& re
 int32_t VkShaderCompiler::RegisterShader(const CShaderAbiView* shader, bool isPixel) {
     if (!shader) return -1;
     std::wstring path = g_k2.ReadWString(shader->sPath);
-    const int32_t idx = CompileBuiltinOrFile(path, isPixel);
+    // Pixel shaders often require LIGHTING/RXGB_NORMALMAP defines supplied per-material in RenderScene3D,
+    // so suppress spurious warnings during pre-registration without preprocessor defines.
+    const int32_t idx = CompileBuiltinOrFileWithDefines(path, isPixel, {}, {}, isPixel);
     auto& vec = isPixel ? m_psShaders : m_vsShaders;
     if (idx >= 0 && idx < static_cast<int32_t>(vec.size())) {
         vec[idx].flags = shader->iShaderFlags;

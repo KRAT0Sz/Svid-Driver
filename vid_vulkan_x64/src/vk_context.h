@@ -131,6 +131,7 @@ struct Draw3DMeshCmd {
     int32_t         modelIndex = -1;
     float           world[16]{};
     CVec4f          color{1.0f, 1.0f, 1.0f, 1.0f};
+    CVec4f          teamcolor{1.0f, 1.0f, 1.0f, 1.0f};
     int32_t         texIndex = -1;
     uint32_t        hRes = 0;
     uint32_t        hSkin = 0;
@@ -261,20 +262,34 @@ private:
     void AddBillboard3D(const SBillboardAbiView& bb, const CCameraAbiView* cam);
     void AddBeam3D(const SBeamAbiView& beam, const CCameraAbiView* cam);
     static VkBlendFactor ToVkBlendFactor(uint8_t k2Blend) noexcept;
+    static VkCullModeFlags ToVkCullMode(uint8_t k2Cull, bool noCull) noexcept;
     VkDescriptorSet GetMeshTexDescriptorSet(const VkCompiledShader* psSh,
-                                            int32_t texIndex, int32_t norm0Index = -1, int32_t norm1Index = -1);
-    VkPipeline      GetOrCreateMeshPipeline(bool skinned, bool texkill, bool depthTest, bool depthWrite,
+                                            const MaterialPhaseInfo* matInfo,
+                                            int32_t overrideDiffIdx,
+                                            int32_t norm0Index = -1,
+                                            int32_t norm1Index = -1);
+    VkPipeline      GetOrCreateMeshPipeline(const VkCompiledShader* vsSh, const VkCompiledShader* psSh,
+                                            bool skinned, bool depthTest, bool depthWrite,
                                             bool blendEnable, uint8_t srcBlend, uint8_t dstBlend,
-                                            bool colorWrite = true, bool lit = false);
+                                            bool colorWrite = true, uint8_t cullMode = K2_CULL_NONE);
     VkPipeline      GetOrCreateEffectPipeline(bool blendEnable, uint8_t srcBlend, uint8_t dstBlend,
                                               bool depthTest, bool depthWrite, uint8_t cullMode);
+    struct CustomUniformParam {
+        std::string name;
+        float       values[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        uint8_t     dims = 1;
+    };
     struct SceneLightingParams {
         CVec3f sunDir{0.57735f, 0.57735f, 0.57735f};
         CVec3f ambient{0.35f, 0.35f, 0.40f};
         CVec3f sunColor{0.95f, 0.90f, 0.85f};
         float  specLevel = 1.0f;
         float  glossiness = 16.0f;
+        float  reflect = 1.0f;
         float  diffuseColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        float  teamColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        bool   lightingEnabled = true;
+        const std::vector<CustomUniformParam>* customParams = nullptr;
     };
     void WriteMeshUniforms(const VkCompiledShader* sh, const CCameraAbiView* cam,
                            const float modelMat[16], const CVec4f& color, uint8_t* dst,
@@ -360,6 +375,7 @@ private:
     uint32_t m_frameUbo3DCursor = 0;
 
     VkSampler             m_linearSampler = VK_NULL_HANDLE;
+    VkSampler             m_repeatSampler = VK_NULL_HANDLE;
     VkSampler             m_volumeSampler = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_texSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool      m_texDescPool = VK_NULL_HANDLE;
@@ -367,6 +383,12 @@ private:
     VkDeviceMemory        m_defaultWhiteMemory = VK_NULL_HANDLE;
     VkImageView           m_defaultWhiteView = VK_NULL_HANDLE;
     VkDescriptorSet       m_defaultWhiteDescSet = VK_NULL_HANDLE;
+    VkImage               m_defaultBlackImage = VK_NULL_HANDLE;
+    VkDeviceMemory        m_defaultBlackMemory = VK_NULL_HANDLE;
+    VkImageView           m_defaultBlackView = VK_NULL_HANDLE;
+    VkImage               m_defaultBlackCubeImage = VK_NULL_HANDLE;
+    VkDeviceMemory        m_defaultBlackCubeMemory = VK_NULL_HANDLE;
+    VkImageView           m_defaultBlackCubeView = VK_NULL_HANDLE;
     VkImage               m_defaultVolumeImage = VK_NULL_HANDLE;
     VkDeviceMemory        m_defaultVolumeMemory = VK_NULL_HANDLE;
     VkImageView           m_defaultVolumeView = VK_NULL_HANDLE;
@@ -387,7 +409,23 @@ private:
     VkPipelineLayout      m_pipeline3DLayout = VK_NULL_HANDLE;
     VkPipeline            m_pipeline3DMesh = VK_NULL_HANDLE;
     VkPipeline            m_pipeline3DMeshSkinned = VK_NULL_HANDLE;
-    std::unordered_map<uint64_t, VkPipeline> m_meshPipelines;
+    struct MeshPipelineKey {
+        int32_t  vsId = -1;
+        int32_t  psId = -1;
+        uint64_t stateBits = 0;
+        bool operator==(const MeshPipelineKey& o) const noexcept {
+            return vsId == o.vsId && psId == o.psId && stateBits == o.stateBits;
+        }
+    };
+    struct MeshPipelineKeyHash {
+        size_t operator()(const MeshPipelineKey& k) const noexcept {
+            uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.vsId)) |
+                         (static_cast<uint64_t>(static_cast<uint32_t>(k.psId)) << 32);
+            h ^= k.stateBits * 0x9e3779b97f4a7c15ull;
+            return static_cast<size_t>(h ^ (h >> 30));
+        }
+    };
+    std::unordered_map<MeshPipelineKey, VkPipeline, MeshPipelineKeyHash> m_meshPipelines;
     VkPipelineLayout      m_pipeline3DEffectLayout = VK_NULL_HANDLE;
     VkShaderModule        m_effectVsMod = VK_NULL_HANDLE;
     VkShaderModule        m_effectPsMod = VK_NULL_HANDLE;
@@ -444,17 +482,27 @@ private:
         std::vector<int32_t> mapping;
     };
     std::unordered_map<uint64_t, BoneMapCacheEntry> m_customBoneMapCache;
-    struct MeshTexComboEntry {
-        int32_t         psId = -1;
-        int32_t         diffuse = -1;
-        int32_t         norm0 = -1;
-        int32_t         norm1 = -1;
-        VkImageView     vDiffuse = VK_NULL_HANDLE;
-        VkImageView     vNorm0 = VK_NULL_HANDLE;
-        VkImageView     vNorm1 = VK_NULL_HANDLE;
-        VkDescriptorSet descSet = VK_NULL_HANDLE;
+    struct MeshTexComboKey {
+        int32_t                 psId = -1;
+        std::array<int32_t, 8>  texIds{{-1, -1, -1, -1, -1, -1, -1, -1}};
+        bool operator==(const MeshTexComboKey& o) const noexcept {
+            return psId == o.psId && texIds == o.texIds;
+        }
     };
-    std::unordered_map<uint64_t, MeshTexComboEntry> m_meshTexComboCache;
+    struct MeshTexComboKeyHash {
+        size_t operator()(const MeshTexComboKey& k) const noexcept {
+            uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.psId)) + 0x9e3779b97f4a7c15ull;
+            for (int32_t id : k.texIds) {
+                h ^= static_cast<uint64_t>(static_cast<uint32_t>(id)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    struct MeshTexComboEntry {
+        std::array<VkImageView, 8> views{};
+        VkDescriptorSet            descSet = VK_NULL_HANDLE;
+    };
+    std::unordered_map<MeshTexComboKey, MeshTexComboEntry, MeshTexComboKeyHash> m_meshTexComboCache;
     VkTextureArchive                          m_texArchive;
     bool                                      m_textureArchiveOpen = false;
     int32_t                                   m_fowTexIndex = -1;
