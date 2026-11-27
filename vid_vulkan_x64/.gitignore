@@ -1,0 +1,23 @@
+# Build directories and CMake/MSVC artifacts
+build/
+out/
+.vs/
+.vscode/
+CMakeUserPresets.json
+
+# Compiled binaries and debug artifacts
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.res
+*.idb
+*.log
+
+# Visual Studio local files
+*.user
+*.suo
+*.sln
+*.vcxproj*
