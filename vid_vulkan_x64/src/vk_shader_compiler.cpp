@@ -220,6 +220,15 @@ std::string VkShaderCompiler::NormalizeSm3ToSpirvHlsl(const std::string& expande
         ReplaceAll(src, ": SV_Target;", ": SV_Target0;");
         static const std::regex vposRe(R"(:\s*VPOS\b)");
         src = std::regex_replace(src, vposRe, ": SV_Position");
+
+        const bool hasVNormal = (src.find("vNormal") != std::string::npos);
+        const bool hasInNormal = (src.find("In.Normal") != std::string::npos);
+        if (hasVNormal || hasInNormal) {
+            const std::string dbgNormalExpr = hasVNormal
+                ? "\n#ifdef VULKAN_DEBUG_NORMALS\n\tOut.Color.rgb = saturate(vNormal * 0.5f + 0.5f);\n#endif\n\treturn Out;"
+                : "\n#ifdef VULKAN_DEBUG_NORMALS\n\tOut.Color.rgb = saturate(normalize(In.Normal) * 0.5f + 0.5f);\n#endif\n\treturn Out;";
+            ReplaceAll(src, "return Out;", dbgNormalExpr);
+        }
     }
 
     std::set<std::string> cubeSamplers, volSamplers;
@@ -398,6 +407,9 @@ void VkShaderCompiler::ReflectSpirv(const std::vector<uint32_t>& spirv, VkCompil
     outMeta.samplers.clear();
     outMeta.inputs.clear();
     outMeta.globalsSize = 0;
+    outMeta.clearBytes = 0;
+    outMeta.bonesOffset = 0;
+    outMeta.hasBones = false;
     if (spirv.size() < 5 || spirv[0] != 0x07230203u) return;
 
     std::unordered_map<uint32_t, std::string> names;
@@ -473,11 +485,58 @@ void VkShaderCompiler::ReflectSpirv(const std::vector<uint32_t>& spirv, VkCompil
         }
     }
 
+    auto classifyUniform = [](const std::string& nm, bool& outSkipMat) -> ShaderUniformKind {
+        outSkipMat = true;
+        if (nm == "mWorldViewProj")        return ShaderUniformKind::WorldViewProj;
+        if (nm == "mWorldViewOffset")      return ShaderUniformKind::WorldViewOffset;
+        if (nm == "mWorldView")            return ShaderUniformKind::WorldView;
+        if (nm == "mViewProj")             return ShaderUniformKind::ViewProj;
+        if (nm == "mWorld")                return ShaderUniformKind::World;
+        if (nm == "mView")                 return ShaderUniformKind::View;
+        if (nm == "mProj")                 return ShaderUniformKind::Proj;
+        if (nm == "mFowProj")              return ShaderUniformKind::FowProj;
+        if (nm == "mSceneProj")            return ShaderUniformKind::SceneProj;
+        if (nm == "vScene")                return ShaderUniformKind::SceneVec;
+        if (nm == "mWorldRotate")          return ShaderUniformKind::WorldRotate;
+        if (nm == "mWorldInverseRotate")   return ShaderUniformKind::WorldInverseRotate;
+        if (nm == "mWorldViewRotate")      return ShaderUniformKind::WorldViewRotate;
+        if (nm == "fTime")                 return ShaderUniformKind::Time;
+        if (nm == "vViewUp")               return ShaderUniformKind::ViewUp;
+        if (nm == "vSunPositionWorld")     return ShaderUniformKind::SunPositionWorld;
+        if (nm == "vSunPositionView")      return ShaderUniformKind::SunPositionView;
+        if (nm == "vAmbient")              return ShaderUniformKind::Ambient;
+        if (nm == "vSunColor")             return ShaderUniformKind::SunColor;
+        if (nm == "vCameraPosition")       return ShaderUniformKind::CameraPosition;
+        if (nm == "vCameraPositionWorld")  return ShaderUniformKind::CameraPositionWorld;
+        if (nm == "vCameraForward")        return ShaderUniformKind::CameraForward;
+        if (nm == "vCameraRight")          return ShaderUniformKind::CameraRight;
+        if (nm == "vCameraUp")             return ShaderUniformKind::CameraUp;
+        if (nm == "vBones")                return ShaderUniformKind::Bones;
+        if (nm == "vObjectColor")          return ShaderUniformKind::ObjectColor;
+        if (nm == "vColor")                return ShaderUniformKind::Color;
+        if (nm == "vTeamColor")            return ShaderUniformKind::TeamColor;
+        outSkipMat = false;
+        if (nm == "vDiffuseColor")         return ShaderUniformKind::DiffuseColor;
+        if (nm == "vSpec")                 return ShaderUniformKind::Spec;
+        if (nm == "fSpecularLevel")        return ShaderUniformKind::SpecularLevel;
+        if (nm == "fReflect")              return ShaderUniformKind::Reflect;
+        if (nm == "fReflectScale")         return ShaderUniformKind::ReflectScale;
+        if (nm == "vReflectColor")         return ShaderUniformKind::ReflectColor;
+        if (nm == "vReflectFresnel")       return ShaderUniformKind::ReflectFresnel;
+        if (nm == "fGlowBrightness")       return ShaderUniformKind::GlowBrightness;
+        if (nm == "fSpeed")                return ShaderUniformKind::Speed;
+        if (nm == "fDelay")                return ShaderUniformKind::Delay;
+        if (nm == "fTexRotate")            return ShaderUniformKind::TexRotate;
+        if (nm == "vRimAlpha")             return ShaderUniformKind::RimAlpha;
+        return ShaderUniformKind::Unknown;
+    };
+
     if (globalsStructId != 0) {
         const auto& mOffs = memberOffsets[globalsStructId];
         const auto& mNms = memberNames[globalsStructId];
         const auto itTypes = structMemberTypes.find(globalsStructId);
         uint32_t maxOff = 0;
+        uint32_t maxNonBoneEnd = 0;
         for (const auto& [idx, off] : mOffs) {
             auto itN = mNms.find(idx);
             if (itN != mNms.end()) {
@@ -488,11 +547,26 @@ void VkShaderCompiler::ReflectSpirv(const std::vector<uint32_t>& spirv, VkCompil
                         sz = itSz->second;
                     }
                 }
-                outMeta.uniforms.push_back({itN->second, off, sz});
+                bool skipMat = false;
+                const ShaderUniformKind kind = classifyUniform(itN->second, skipMat);
+                outMeta.uniforms.push_back({itN->second, off, sz, kind, skipMat});
+                if (kind == ShaderUniformKind::Bones) {
+                    outMeta.hasBones = true;
+                    outMeta.bonesOffset = off;
+                } else {
+                    const uint32_t endOff = off + (sz > 0u ? sz : 64u);
+                    if (endOff > maxNonBoneEnd) maxNonBoneEnd = endOff;
+                }
             }
             if (off > maxOff) maxOff = off;
         }
         outMeta.globalsSize = AlignUp(maxOff + 64u, 16u);
+        if (outMeta.hasBones) {
+            outMeta.globalsSize = std::max(outMeta.globalsSize, outMeta.bonesOffset + 72u * 64u);
+            outMeta.clearBytes = AlignUp(std::max(maxNonBoneEnd, 16u), 16u);
+        } else {
+            outMeta.clearBytes = outMeta.globalsSize;
+        }
     }
 
     for (const auto& [varId, ptrId] : varPtrType) {
@@ -540,8 +614,13 @@ int32_t VkShaderCompiler::CompileBuiltinOrFileWithDefines(const std::wstring& re
                                                           bool quiet) {
     auto& cache = isPixel ? m_psCache : m_vsCache;
     auto& vec = isPixel ? m_psShaders : m_vsShaders;
-    const std::wstring key = ToLowerW(relPath + cacheSuffix);
-    if (auto it = cache.find(key); it != cache.end()) {
+    thread_local std::wstring s_lookupKey;
+    s_lookupKey.assign(relPath);
+    s_lookupKey.append(cacheSuffix);
+    for (wchar_t& ch : s_lookupKey) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    if (auto it = cache.find(s_lookupKey); it != cache.end()) {
         return it->second;
     }
 
@@ -560,7 +639,7 @@ int32_t VkShaderCompiler::CompileBuiltinOrFileWithDefines(const std::wstring& re
     }
 
     vec.push_back(std::move(slot));
-    cache[key] = vec.back().id;
+    cache[s_lookupKey] = vec.back().id;
     return vec.back().id;
 }
 

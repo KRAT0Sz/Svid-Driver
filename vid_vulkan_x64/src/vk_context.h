@@ -6,6 +6,7 @@
 #include "vk_texture_archive.h"
 #include "k2_bridge.h"
 #include "vk_terrain.h"
+#include "vk_shader_compiler.h"
 
 #include <array>
 #include <cstdint>
@@ -49,12 +50,19 @@ struct DrawEffectBatch {
     uint32_t vertexCount = 0;
     int32_t  diffuseTexIndex = -1;
     int32_t  revealTexIndex = -1;
+    int32_t  depthBias = 0;
+    int32_t  effectLayer = 0;
+    float    fDepth = 0.0f;
     uint8_t  srcBlend = K2_BLEND_SRC_ALPHA;
     uint8_t  dstBlend = K2_BLEND_ONE_MINUS_SRC_ALPHA;
     uint8_t  cullMode = K2_CULL_NONE;
     bool     blendEnable = true;
     bool     depthTest = true;
     bool     depthWrite = false;
+    bool     depthSlopeBias = false;
+    bool     alphaTest = false;
+    bool     isLitEffect = false;
+    bool     isGroundSprite = false;
     uint8_t  effectShader = 0;
     float    borderSharpness = 4.0f;
     float    uvScroll[2] = {0.0f, 0.0f};
@@ -159,6 +167,7 @@ struct VkRenderState {
     std::vector<DebugPointCmd> points3d;
     std::vector<DebugLineCmd>  lines3d;
     std::vector<Draw3DMeshCmd>   queuedMeshes3d;
+    std::vector<Draw3DMeshCmd>   queuedOutlineMeshes3d;
     std::vector<VertexEffect3D>  effectVerts3d;
     std::vector<DrawEffectBatch> effectBatches3d;
 };
@@ -286,16 +295,27 @@ private:
     bool CreateSceneOffscreenTargets();
     void DestroySceneOffscreenTargets();
     void UpdateSceneCopyDescSet();
+    void UpdateOutlineDescSets();
     void BeginMainPassIfNeeded();
     void EndMainPassIfNeeded();
     void Flush2D(VkCommandBuffer cmd);
     void RenderScene3D(VkCommandBuffer cmd, const CCameraAbiView* cam);
+    void RenderOutlines3D(VkCommandBuffer cmd, const CCameraAbiView* cam);
     void RenderEffects3D(VkCommandBuffer cmd, const CCameraAbiView* cam);
-    void AppendEffectBatch(uint32_t firstVertex, uint32_t vertexCount, const MaterialPhaseInfo& matInfo);
-    void QueueEffectQuad3D(const VertexEffect3D v[4], ResHandle hMaterial, float paramTime = 0.0f);
-    void QueueEffectTri3D(const VertexEffect3D v[3], ResHandle hMaterial, float paramTime = 0.0f);
+    bool BuildModelDrawCmd(const CSceneEntityAbiView& ent, Draw3DMeshCmd& outCmd) const;
+    const int32_t* ResolveDrawBoneMapping(const Draw3DMeshCmd& draw, uint32_t& outNumModelBones);
+    void AppendEffectBatch(uint32_t firstVertex, uint32_t vertexCount, const MaterialPhaseInfo& matInfo,
+                           int32_t overrideTexIndex = -1, int32_t effectLayer = 0, float fDepth = 0.0f,
+                           bool isGroundSprite = false);
+    void QueueEffectQuad3D(const VertexEffect3D v[4], ResHandle hMaterial, float paramTime = 0.0f,
+                           int32_t overrideTexIndex = -1, int32_t effectLayer = 0, float fDepth = 0.0f,
+                           bool isGroundSprite = false);
+    void QueueEffectTri3D(const VertexEffect3D v[3], ResHandle hMaterial, float paramTime = 0.0f,
+                          int32_t overrideTexIndex = -1, int32_t effectLayer = 0, float fDepth = 0.0f,
+                          bool isGroundSprite = false);
     void AddBillboard3D(const SBillboardAbiView& bb, const CCameraAbiView* cam);
     void AddBeam3D(const SBeamAbiView& beam, const CCameraAbiView* cam);
+    void AddGroundSprite3D(const CSceneEntityAbiView& ent, const CCameraAbiView* cam);
     static VkBlendFactor ToVkBlendFactor(uint8_t k2Blend) noexcept;
     static VkCullModeFlags ToVkCullMode(uint8_t k2Cull, bool noCull) noexcept;
     enum class VertexLayoutKind : uint8_t {
@@ -331,7 +351,8 @@ private:
                                             bool skinned, bool depthTest, bool depthWrite,
                                             bool blendEnable, uint8_t srcBlend, uint8_t dstBlend,
                                             bool colorWrite = true, uint8_t cullMode = K2_CULL_NONE,
-                                            VertexLayoutKind vtxLayout = VertexLayoutKind::Mesh3D);
+                                            VertexLayoutKind vtxLayout = VertexLayoutKind::Mesh3D,
+                                            uint8_t polyMode = 0);
     bool            CreateStaticBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage,
                                        VkBuffer& outBuf, VkDeviceMemory& outMem) const;
     bool            CreateOrUpdateRawTexture2D(int32_t& slotId, uint32_t w, uint32_t h,
@@ -339,7 +360,39 @@ private:
                                                const void* data, size_t byteSize,
                                                const CVec4f& avg, const wchar_t* debugPath);
     VkPipeline      GetOrCreateEffectPipeline(bool blendEnable, uint8_t srcBlend, uint8_t dstBlend,
-                                              bool depthTest, bool depthWrite, uint8_t cullMode);
+                                              bool depthTest, bool depthWrite, uint8_t cullMode,
+                                              uint8_t polyMode = 0);
+    struct DebugRenderFlags {
+        bool wireframe = false;
+        bool foliageWireframe = false;
+        bool points = false;
+        bool drawBones = false;
+        bool drawBoneNames = false;
+        bool hideTerrain = false;
+        bool hideWater = false;
+        bool terrainShowNormals = false;
+        bool terrainCliffs = true;
+        bool terrainLayer1 = true;
+        bool terrainLayer2 = true;
+        bool terrainShowGrid = false;
+        bool drawParticleSystems = true;
+        bool lighting = true;
+        bool showNormals = false;
+        bool drawMeshNames = false;
+        bool drawModelBounds = false;
+        int  texturesMode = 0; // 1=no diffuse, 2=no normals, 3=neither, 4=size hint
+        bool sky = true;
+    };
+    void RefreshDebugRenderFlags();
+    const DebugRenderFlags& DebugFlags() const noexcept { return m_debug; }
+    uint8_t ActivePolyMode(bool isFoliage = false) const noexcept {
+        if (m_debug.points) return 2;
+        if (m_debug.wireframe || (isFoliage && m_debug.foliageWireframe)) return 1;
+        return 0;
+    }
+    int32_t EnsureSizeHintTextureForSlot(int32_t texIndex);
+    void DrawDebugText2D(float x, float y, const char* text, const CVec4f& color, float scale = 1.0f);
+    void DrawDebugWorldBox(const CCameraAbiView* cam, const float bounds6[6], const float* worldMat16, const CVec4f& col);
     struct CustomUniformParam {
         std::string name;
         float       values[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -371,9 +424,11 @@ private:
 
     int32_t AcquireFreeTextureSlot(ETextureType type, ETextureFormat fmt);
     void    UpdateSlotDescriptor(VkTextureSlot& slot);
+    VkDescriptorSet Resolve2dTexDesc(int32_t idx, uint32_t samplerMode, uint32_t& outMaxDim);
     bool    UploadBitmapFaces(int32_t slotId, const CBitmapAbiView* faces, uint32_t faceCount, bool isCube);
     bool    UploadRawPixels(int32_t slotId, uint32_t w, uint32_t h, uint32_t layers, bool isCube,
                             VkFormat vkFmt, const void* data, size_t byteSize, const CVec4f& avg);
+    bool    UploadFowPixelsAsync(uint32_t w, uint32_t h, const void* data, size_t byteSize, const CVec4f& avg);
     bool    UploadRawPixelsWithMips(int32_t slotId, uint32_t w, uint32_t h, uint32_t layers, uint32_t mipLevels,
                                     bool isCube, VkFormat vkFmt, const void* data, size_t byteSize,
                                     const VkBufferImageCopy* regions, uint32_t regionCount, const CVec4f& avg,
@@ -398,6 +453,7 @@ private:
     VkPhysicalDeviceProperties m_physProps{};
     bool                       m_supportsBC = false;
     bool                       m_supportsAnisotropy = false;
+    bool                       m_supportsFillModeNonSolid = false;
     VkDevice                   m_device = VK_NULL_HANDLE;
     VkQueue                    m_graphicsQueue = VK_NULL_HANDLE;
     VkQueue                    m_presentQueue = VK_NULL_HANDLE;
@@ -409,6 +465,8 @@ private:
     VkFormat                   m_swapFormat = VK_FORMAT_B8G8R8A8_UNORM;
     VkFormat                   m_depthFormat = VK_FORMAT_D32_SFLOAT;
     VkExtent2D                 m_swapExtent{1280, 720};
+    int32_t                    m_swapInterval = 0;
+    VkPhysicalDeviceMemoryProperties m_memProps{};
     std::vector<VkImage>       m_swapImages;
     std::vector<VkImageView>   m_swapViews;
     std::vector<VkFramebuffer> m_swapFramebuffers;
@@ -425,16 +483,20 @@ private:
     OffscreenRT m_sceneCopyRT{};
     OffscreenRT m_waterDistortionRT{};
     OffscreenRT m_reflectionRT{};
+    OffscreenRT m_outlineRtA{};
+    OffscreenRT m_outlineRtB{};
     uint32_t    m_rtViewsGeneration = 1;
     bool        m_frameCleared = false;
     bool        m_sceneCopyCapturedInScene = false;
     VkDescriptorSet m_sceneCopyDescSet = VK_NULL_HANDLE;
+    VkDescriptorSet m_outlineDescSetA = VK_NULL_HANDLE;
+    VkDescriptorSet m_outlineDescSetB = VK_NULL_HANDLE;
 
     static constexpr uint32_t kMaxFramesInFlight = 2;
     static constexpr uint32_t kMaxTexDescriptors = 8192;
     static constexpr uint32_t kMaxMeshSamplers = 16;
-    static constexpr uint32_t kMax2DVertsPerFrame = 0x10000;
-    static constexpr uint32_t kMaxEffect3DVertsPerFrame = 0x10000;
+    static constexpr uint32_t kMax2DVertsPerFrame = 0x20000;
+    static constexpr uint32_t kMaxEffect3DVertsPerFrame = 0x40000;
     static constexpr uint32_t kMax3DDrawsPerFrame = 16384;
     static constexpr uint32_t kMaxGpuBones = 72;
 
@@ -456,8 +518,16 @@ private:
     VkSampler             m_linearSampler = VK_NULL_HANDLE;
     VkSampler             m_repeatSampler = VK_NULL_HANDLE;
     VkSampler             m_volumeSampler = VK_NULL_HANDLE;
+    std::array<VkSampler, 8> m_gui2dSamplers{}; // bit0: wrapU(0x20), bit1: wrapV(0x40), bit2: noMip(0x100)
     VkDescriptorSetLayout m_texSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool      m_texDescPool = VK_NULL_HANDLE;
+    VkDescriptorPool      m_gui2dDescPool = VK_NULL_HANDLE;
+    struct Gui2dDescEntry {
+        VkDescriptorSet descSet = VK_NULL_HANDLE;
+        VkImageView     view = VK_NULL_HANDLE;
+        uint64_t        viewGen = 0;
+    };
+    std::unordered_map<uint64_t, Gui2dDescEntry> m_gui2dDescCache;
     VkImage               m_defaultWhiteImage = VK_NULL_HANDLE;
     VkDeviceMemory        m_defaultWhiteMemory = VK_NULL_HANDLE;
     VkImageView           m_defaultWhiteView = VK_NULL_HANDLE;
@@ -510,6 +580,13 @@ private:
     VkShaderModule        m_effectVsMod = VK_NULL_HANDLE;
     VkShaderModule        m_effectPsMod = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkPipeline> m_effectPipelines;
+    VkCompiledShader      m_outlineMeshVs{};
+    VkCompiledShader      m_outlineMeshSkinnedVs{};
+    VkCompiledShader      m_outlineMeshPs{};
+    VkCompiledShader      m_outlineMeshTexkillPs{};
+    VkPipelineLayout      m_outlinePostLayout = VK_NULL_HANDLE;
+    VkPipeline            m_outlinePostDilationPipe = VK_NULL_HANDLE;
+    VkPipeline            m_outlinePostCompositePipe = VK_NULL_HANDLE;
     VkBuffer              m_vbEffect3D = VK_NULL_HANDLE;
     VkDeviceMemory        m_vbEffect3DMemory = VK_NULL_HANDLE;
     VertexEffect3D*       m_vbEffect3DMapped = nullptr;
@@ -606,9 +683,27 @@ private:
     bool                                      m_fowUploadedBlur = false;
     float                                     m_fowUploadedLerp = -1.0f;
     float                                     m_fowUploadedClear = -1.0f;
+    bool                                      m_fowImageInitialized = false;
+    bool                                      m_fowDeferredUpload = false;
+    bool                                      m_fowDeferredClear = false;
+    bool                                      m_fowDeferredBlur = false;
+    float                                     m_fowDeferredLerp = 1.0f;
+    struct FowStagingSlot {
+        VkBuffer       buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void*          mapped = nullptr;
+        VkDeviceSize   capacity = 0;
+    };
+    std::array<FowStagingSlot, kMaxFramesInFlight> m_fowStaging{};
+    std::vector<uint8_t>                      m_fowWorkBase;
+    std::vector<uint8_t>                      m_fowWorkSmoothA;
+    std::vector<uint8_t>                      m_fowWorkSmoothB;
+    std::vector<uint8_t>                      m_fowWorkRgba;
     int32_t                                   m_transBlackTexId = -1;
     int32_t                                   m_flatNormalRxgbTexId = -1;
     int32_t                                   m_flatBlackTexId = -1;
+    std::array<int32_t, 5>                    m_sizeHintTexIds{{-1, -1, -1, -1, -1}};
+    DebugRenderFlags                          m_debug{};
     const CDynamicTexture*                    m_boundRT = nullptr;
     VkTerrainSystem                           m_terrain;
 };

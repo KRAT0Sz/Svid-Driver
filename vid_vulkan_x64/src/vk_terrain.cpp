@@ -979,6 +979,14 @@ void VkTerrainSystem::RebuildTerrainChunkCliffs(int32_t cx, int32_t cy) {
     }
 
     if (flatIndices.empty()) return;
+    float cMin[3] = {1e18f, 1e18f, 1e18f};
+    float cMax[3] = {-1e18f, -1e18f, -1e18f};
+    for (const auto& v : verts) {
+        cMin[0] = std::min(cMin[0], v.pos[0]); cMin[1] = std::min(cMin[1], v.pos[1]); cMin[2] = std::min(cMin[2], v.pos[2]);
+        cMax[0] = std::max(cMax[0], v.pos[0]); cMax[1] = std::max(cMax[1], v.pos[1]); cMax[2] = std::max(cMax[2], v.pos[2]);
+    }
+    ch.cliffBoundsMin[0] = cMin[0]; ch.cliffBoundsMin[1] = cMin[1]; ch.cliffBoundsMin[2] = cMin[2];
+    ch.cliffBoundsMax[0] = cMax[0]; ch.cliffBoundsMax[1] = cMax[1]; ch.cliffBoundsMax[2] = cMax[2];
     ch.cliffVertCount = static_cast<uint32_t>(verts.size());
     ch.cliffIndexCount = static_cast<uint32_t>(flatIndices.size());
     m_ctx->CreateStaticBuffer(verts.data(), verts.size() * sizeof(CliffVertexGpu),
@@ -1395,12 +1403,20 @@ void VkTerrainSystem::PreparePendingUpdates() {
     }
 }
 
-bool VkTerrainSystem::HasVisibleWater(float& outWaterZ) const noexcept {
+bool VkTerrainSystem::HasVisibleWater(float& outWaterZ, const CCameraAbiView* cam) const noexcept {
     if (!m_world || m_waterChunks.empty()) return false;
+    const bool checkVis = (cam && cam->pWorld && (cam->iFlags & K2_CAM_NO_CULL) == 0);
     double sumZ = 0.0;
     uint32_t cnt = 0;
     for (const auto& ch : m_waterChunks) {
         if (ch.hasVisibleWater && ch.vb != VK_NULL_HANDLE && ch.ib != VK_NULL_HANDLE) {
+            if (checkVis) {
+                const float bounds6[6] = {
+                    ch.boundsMin[0], ch.boundsMin[1], ch.boundsMin[2],
+                    ch.boundsMax[0], ch.boundsMax[1], ch.boundsMax[2]
+                };
+                if (!g_k2.IsSceneAABBVisible(bounds6)) continue;
+            }
             sumZ += ch.avgHeight;
             ++cnt;
         }
@@ -1417,7 +1433,11 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
     if (!m_world || !m_ctx || !m_ctx->m_shaders || !m_ctx->m_ubo3DMapped) return;
     if (cam && (cam->iFlags & (1 | K2_CAM_NO_WORLD)) != 0) return; // CAM_NO_TERRAIN / CAM_NO_WORLD
 
-    const int lq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderLightingQuality", 0), 0, 2);
+    const auto& dbg = m_ctx->DebugFlags();
+    if (dbg.hideTerrain && !dbg.terrainCliffs) return;
+
+    const bool showNormals = dbg.showNormals || dbg.terrainShowNormals;
+    const int lq = showNormals ? 0 : std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderLightingQuality", 0), 0, 2);
     const int fq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderFalloffQuality", 0), 0, 1);
     const int fogq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderFogQuality", 0), 0, 1);
     const int wq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderWaterQuality", 1), 0, 2);
@@ -1428,6 +1448,14 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
     const bool useAlphamap = g_k2.GetNamedCvarBool(L"vid_terrainAlphamap", true);
     const bool fow = m_ctx->IsFogOfWarShaderActive(cam);
     const bool camNoCull = (cam && (cam->iFlags & K2_CAM_NO_CULL) != 0);
+    const uint8_t polyMode = m_ctx->ActivePolyMode(false);
+    const bool terrLightingActive = dbg.lighting || showNormals;
+
+    int32_t flatBlackSlot = -1;
+    if (!dbg.terrainLayer1 || !dbg.terrainLayer2) {
+        flatBlackSlot = m_ctx->EnsureSolidHelperTexture(
+            m_ctx->m_flatBlackTexId, TEXFMT_A8R8G8B8, 0xff000000u, {0.0f, 0.0f, 0.0f, 1.0f}, L"$flatblack_3d");
+    }
 
     CVec3f sunDir{0.57735f, 0.57735f, 0.57735f}, amb{0.35f, 0.35f, 0.40f}, sunCol{0.95f, 0.90f, 0.85f};
     CVec3f entAmb{}, entSun{};
@@ -1459,6 +1487,87 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
     const std::vector<std::wstring> commonDefs = BuildCommonDefines(lq, fq, fogq, wq, refl, rim, sso, fspec, fow);
     const std::wstring commonSuf = BuildQualitySuffix(lq, fq, fogq, wq, refl, rim, sso, fspec, fow);
 
+    // Pre-resolve shader IDs (never raw pointers across CompileBuiltinOrFileWithDefines calls).
+    int32_t terrVsIds[2]{-1, -1};
+    {
+        terrVsIds[0] = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+            L"terrain_color.vsh", false, commonSuf, commonDefs);
+        std::vector<std::wstring> vsDefs1 = commonDefs;
+        vsDefs1.push_back(L"-DTERRAIN_ALPHAMAP=1");
+        terrVsIds[1] = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+            L"terrain_color.vsh", false, commonSuf + L"_am1", vsDefs1);
+    }
+
+    int32_t terrPsIds[4]{-1, -1, -1, -1}; // bit0: hasAlpha, bit1: rxgb
+    bool terrPsQueried[4]{};
+    auto getTerrPsId = [&](bool hasAlpha, bool rxgb) -> int32_t {
+        const uint32_t key = (hasAlpha ? 1u : 0u) | (rxgb ? 2u : 0u);
+        if (!terrPsQueried[key]) {
+            terrPsQueried[key] = true;
+            std::vector<std::wstring> psDefs = commonDefs;
+            psDefs.push_back(terrLightingActive ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
+            std::wstring psSuf = commonSuf + (terrLightingActive ? L"#terr_lit1" : L"#terr_lit0");
+            if (hasAlpha) { psDefs.push_back(L"-DTERRAIN_ALPHAMAP=1"); psSuf += L"_am1"; }
+            if (rxgb) { psDefs.push_back(L"-DRXGB_NORMALMAP=1"); psSuf += L"_rxgb1"; }
+            if (showNormals) { psDefs.push_back(L"-DVULKAN_DEBUG_NORMALS=1"); psSuf += L"_dbgN"; }
+            int32_t psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+                L"terrain_color.psh", true, psSuf, psDefs, showNormals);
+            const VkCompiledShader* psSh = m_ctx->m_shaders->GetShaderSlot(psIdx, true);
+            if ((!psSh || psSh->module == VK_NULL_HANDLE) && showNormals) {
+                std::vector<std::wstring> fbDefs = commonDefs;
+                fbDefs.push_back(terrLightingActive ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
+                if (hasAlpha) fbDefs.push_back(L"-DTERRAIN_ALPHAMAP=1");
+                if (rxgb) fbDefs.push_back(L"-DRXGB_NORMALMAP=1");
+                psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+                    L"terrain_color.psh", true, commonSuf + L"#terr_fb", fbDefs);
+            }
+            terrPsIds[key] = psIdx;
+        }
+        return terrPsIds[key];
+    };
+
+    int32_t cliffVsId = -1;
+    bool cliffVsQueried = false;
+    int32_t cliffPsIds[2]{-1, -1}; // index: rxgb ? 1 : 0
+    bool cliffPsQueried[2]{};
+    auto getCliffPsId = [&](bool rxgb) -> int32_t {
+        const uint32_t key = rxgb ? 1u : 0u;
+        if (!cliffPsQueried[key]) {
+            cliffPsQueried[key] = true;
+            std::vector<std::wstring> cpsDefs = commonDefs;
+            cpsDefs.push_back(terrLightingActive ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
+            if (rxgb) cpsDefs.push_back(L"-DRXGB_NORMALMAP=1");
+            if (showNormals) cpsDefs.push_back(L"-DVULKAN_DEBUG_NORMALS=1");
+            const std::wstring cpsSuf = commonSuf +
+                (terrLightingActive ? L"#cliff_lit1" : L"#cliff_lit0") +
+                (rxgb ? L"_rxgb1" : L"_rxgb0") +
+                (showNormals ? L"_dbgN" : L"");
+            int32_t cpsIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+                L"mesh_color_cliff.psh", true, cpsSuf, cpsDefs, showNormals);
+            const VkCompiledShader* cpsSh = m_ctx->m_shaders->GetShaderSlot(cpsIdx, true);
+            if ((!cpsSh || cpsSh->module == VK_NULL_HANDLE) && showNormals) {
+                std::vector<std::wstring> fbDefs = commonDefs;
+                fbDefs.push_back(terrLightingActive ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
+                if (rxgb) fbDefs.push_back(L"-DRXGB_NORMALMAP=1");
+                cpsIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+                    L"mesh_color_cliff.psh", true, commonSuf + (rxgb ? L"#cliff_fb1" : L"#cliff_fb0"), fbDefs);
+            }
+            cliffPsIds[key] = cpsIdx;
+        }
+        return cliffPsIds[key];
+    };
+
+    static constexpr float kIdentMat[16] = {
+        1.f, 0.f, 0.f, 0.f,
+        0.f, 1.f, 0.f, 0.f,
+        0.f, 0.f, 1.f, 0.f,
+        0.f, 0.f, 0.f, 1.f
+    };
+    std::vector<VkContext::CustomUniformParam> cliffCustom(1);
+    cliffCustom[0].name = "fWorldTextureProjection";
+    cliffCustom[0].values[0] = worldTexProj;
+    cliffCustom[0].dims = 1;
+
     const uint8_t effCullTerr = camNoCull
         ? static_cast<uint8_t>(K2_CULL_NONE)
         : static_cast<uint8_t>(flipCull ? K2_CULL_FRONT : K2_CULL_BACK);
@@ -1477,7 +1586,7 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
     terrLighting.sunColor = sunCol;
     terrLighting.specLevel = terrMatInfo.valid ? terrMatInfo.specularLevel : 0.65f;
     terrLighting.glossiness = terrMatInfo.valid ? terrMatInfo.glossiness : 380.0f;
-    terrLighting.lightingEnabled = true;
+    terrLighting.lightingEnabled = dbg.lighting;
     terrLighting.customParams = &terrCustom;
     if (terrMatInfo.valid) {
         std::memcpy(terrLighting.diffuseColor, terrMatInfo.diffuseColor, sizeof(terrLighting.diffuseColor));
@@ -1486,20 +1595,16 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
     for (int32_t cy = 0; cy < m_terrainChunksY; ++cy) {
         for (int32_t cx = 0; cx < m_terrainChunksX; ++cx) {
             const auto& ch = m_terrainChunks[static_cast<size_t>(cy) * m_terrainChunksX + cx];
-            const bool hasAlpha = (ch.alphaTexSlot >= 0) && useAlphamap;
+            const bool hasAlpha = (ch.alphaTexSlot >= 0) && useAlphamap && dbg.terrainLayer2;
 
-            if (ch.vb != VK_NULL_HANDLE && ch.ib != VK_NULL_HANDLE && !ch.batches.empty()) {
+            if (!dbg.hideTerrain && (dbg.terrainLayer1 || dbg.terrainLayer2) &&
+                ch.vb != VK_NULL_HANDLE && ch.ib != VK_NULL_HANDLE && !ch.batches.empty()) {
                 float bounds6[6] = {
                     ch.boundsMin[0], ch.boundsMin[1], ch.boundsMin[2],
                     ch.boundsMax[0], ch.boundsMax[1], ch.boundsMax[2]
                 };
-                if (!cam || !cam->pWorld || g_k2.IsSceneAABBVisible(bounds6)) {
-                    std::vector<std::wstring> vsDefs = commonDefs;
-                    std::wstring vsSuf = commonSuf;
-                    if (hasAlpha) { vsDefs.push_back(L"-DTERRAIN_ALPHAMAP=1"); vsSuf += L"_am1"; }
-                    const int32_t vsIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
-                        L"terrain_color.vsh", false, vsSuf, vsDefs);
-                    const VkCompiledShader* vsSh = m_ctx->m_shaders->GetShaderSlot(vsIdx, false);
+                if (camNoCull || !cam || !cam->pWorld || g_k2.IsSceneAABBVisible(bounds6)) {
+                    const int32_t vsId = terrVsIds[hasAlpha ? 1 : 0];
 
                     float worldMat[16] = {
                         1.f, 0.f, 0.f, 0.f,
@@ -1521,20 +1626,14 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
                             const auto fmt = m_ctx->m_textures[b.norm0].format;
                             rxgb = (fmt == TEXFMT_NORMALMAP_RXGB || fmt == TEXFMT_NORMALMAP);
                         }
-
-                        std::vector<std::wstring> psDefs = commonDefs;
-                        psDefs.push_back(L"-DLIGHTING=1");
-                        std::wstring psSuf = commonSuf + L"#terr_lit1";
-                        if (hasAlpha) { psDefs.push_back(L"-DTERRAIN_ALPHAMAP=1"); psSuf += L"_am1"; }
-                        if (rxgb) { psDefs.push_back(L"-DRXGB_NORMALMAP=1"); psSuf += L"_rxgb1"; }
-                        const int32_t psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
-                            L"terrain_color.psh", true, psSuf, psDefs);
-                        const VkCompiledShader* psSh = m_ctx->m_shaders->GetShaderSlot(psIdx, true);
+                        const int32_t psId = getTerrPsId(hasAlpha, rxgb);
+                        const VkCompiledShader* vsSh = m_ctx->m_shaders->GetShaderSlot(vsId, false);
+                        const VkCompiledShader* psSh = m_ctx->m_shaders->GetShaderSlot(psId, true);
                         if (!vsSh || !psSh) continue;
 
                         VkPipeline pipe = m_ctx->GetOrCreateMeshPipeline(
                             vsSh, psSh, false, true, true, false, K2_BLEND_ONE, K2_BLEND_ZERO,
-                            true, effCullTerr, VkContext::VertexLayoutKind::Terrain);
+                            true, effCullTerr, VkContext::VertexLayoutKind::Terrain, polyMode);
                         if (pipe == VK_NULL_HANDLE) continue;
                         if (pipe != lastPipe) {
                             ::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -1557,16 +1656,16 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
                                                   0, 1, &m_ctx->m_ubo3DDescSet, 2, dynOffs);
 
                         VkContext::TerrainSamplerOverrides ov{};
-                        ov.diff0 = b.diff0;
+                        ov.diff0 = dbg.terrainLayer1 ? b.diff0 : flatBlackSlot;
                         ov.norm0 = b.norm0;
                         ov.norm0Spec = b.norm0Spec;
-                        ov.diff1 = b.diff1;
+                        ov.diff1 = dbg.terrainLayer2 ? b.diff1 : flatBlackSlot;
                         ov.norm1 = b.norm1;
                         ov.norm1Spec = b.norm1Spec;
                         ov.alpha = hasAlpha ? ch.alphaTexSlot : -1;
 
                         VkDescriptorSet texSet = m_ctx->GetMeshTexDescriptorSet(
-                            psSh, terrMatInfo.valid ? &terrMatInfo : nullptr, b.diff0, b.norm0, b.norm0Spec, &ov);
+                            psSh, terrMatInfo.valid ? &terrMatInfo : nullptr, ov.diff0, b.norm0, b.norm0Spec, &ov);
 
                         if (texSet != lastTexSet && texSet != VK_NULL_HANDLE) {
                             ::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ctx->m_pipeline3DLayout,
@@ -1578,29 +1677,27 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
                 }
             }
 
-            // Cliff batches for this chunk
-            if (ch.cliffVb != VK_NULL_HANDLE && ch.cliffIb != VK_NULL_HANDLE && !ch.cliffBatches.empty()) {
-                const float identMat[16] = {
-                    1.f, 0.f, 0.f, 0.f,
-                    0.f, 1.f, 0.f, 0.f,
-                    0.f, 0.f, 1.f, 0.f,
-                    0.f, 0.f, 0.f, 1.f
-                };
-                std::vector<std::wstring> cliffVsDefs = commonDefs;
-                cliffVsDefs.push_back(L"-DTEXCOORDS=1");
-                const int32_t cvsIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
-                    L"mesh_color_cliff.vsh", false, commonSuf + L"#cliff_tc1", cliffVsDefs);
-                const VkCompiledShader* cvsSh = m_ctx->m_shaders->GetShaderSlot(cvsIdx, false);
-                if (!cvsSh) continue;
+            // Cliff batches for this chunk (culled via chunk cliff AABB)
+            if (dbg.terrainCliffs && ch.cliffVb != VK_NULL_HANDLE && ch.cliffIb != VK_NULL_HANDLE && !ch.cliffBatches.empty()) {
+                if (!camNoCull && cam && cam->pWorld) {
+                    const float cBounds6[6] = {
+                        ch.cliffBoundsMin[0], ch.cliffBoundsMin[1], ch.cliffBoundsMin[2],
+                        ch.cliffBoundsMax[0], ch.cliffBoundsMax[1], ch.cliffBoundsMax[2]
+                    };
+                    if (!g_k2.IsSceneAABBVisible(cBounds6)) continue;
+                }
+                if (!cliffVsQueried) {
+                    cliffVsQueried = true;
+                    std::vector<std::wstring> cliffVsDefs = commonDefs;
+                    cliffVsDefs.push_back(L"-DTEXCOORDS=1");
+                    cliffVsId = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+                        L"mesh_color_cliff.vsh", false, commonSuf + L"#cliff_tc1", cliffVsDefs);
+                }
+                if (cliffVsId < 0) continue;
 
                 const VkDeviceSize vbOff = 0;
                 ::vkCmdBindVertexBuffers(cmd, 0, 1, &ch.cliffVb, &vbOff);
                 ::vkCmdBindIndexBuffer(cmd, ch.cliffIb, 0, VK_INDEX_TYPE_UINT32);
-
-                std::vector<VkContext::CustomUniformParam> cliffCustom(1);
-                cliffCustom[0].name = "fWorldTextureProjection";
-                cliffCustom[0].values[0] = worldTexProj;
-                cliffCustom[0].dims = 1;
 
                 for (const auto& cb : ch.cliffBatches) {
                     if (uboCursor >= VkContext::kMax3DDrawsPerFrame) break;
@@ -1616,13 +1713,10 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
                         }
                     }
 
-                    std::vector<std::wstring> cpsDefs = commonDefs;
-                    cpsDefs.push_back(L"-DLIGHTING=1");
-                    if (rxgb) cpsDefs.push_back(L"-DRXGB_NORMALMAP=1");
-                    const int32_t cpsIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
-                        L"mesh_color_cliff.psh", true, commonSuf + (rxgb ? L"#cliff_rxgb1" : L"#cliff_rxgb0"), cpsDefs);
-                    const VkCompiledShader* cpsSh = m_ctx->m_shaders->GetShaderSlot(cpsIdx, true);
-                    if (!cpsSh) continue;
+                    const int32_t cpsId = getCliffPsId(rxgb);
+                    const VkCompiledShader* cvsSh = m_ctx->m_shaders->GetShaderSlot(cliffVsId, false);
+                    const VkCompiledShader* cpsSh = m_ctx->m_shaders->GetShaderSlot(cpsId, true);
+                    if (!cvsSh || !cpsSh) continue;
 
                     uint8_t baseCull = cMat.valid ? static_cast<uint8_t>(cMat.cullMode) : static_cast<uint8_t>(K2_CULL_BACK);
                     if (flipCull) {
@@ -1633,7 +1727,7 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
 
                     VkPipeline pipe = m_ctx->GetOrCreateMeshPipeline(
                         cvsSh, cpsSh, false, true, true, false, K2_BLEND_ONE, K2_BLEND_ZERO,
-                        true, effCullCliff, VkContext::VertexLayoutKind::Cliff);
+                        true, effCullCliff, VkContext::VertexLayoutKind::Cliff, polyMode);
                     if (pipe == VK_NULL_HANDLE) continue;
                     if (pipe != lastPipe) {
                         ::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -1652,9 +1746,9 @@ void VkTerrainSystem::RenderOpaqueTerrainAndCliffs(VkCommandBuffer cmd, const CC
                     const uint32_t psOff = psSlice * m_ctx->m_ubo3DSliceBytes;
                     ++uboCursor;
 
-                    m_ctx->WriteMeshUniforms(cvsSh, cam, identMat, {1.f, 1.f, 1.f, 1.f},
+                    m_ctx->WriteMeshUniforms(cvsSh, cam, kIdentMat, {1.f, 1.f, 1.f, 1.f},
                                              m_ctx->m_ubo3DMapped + vsOff, nullptr, 0, &cLight);
-                    m_ctx->WriteMeshUniforms(cpsSh, cam, identMat, {1.f, 1.f, 1.f, 1.f},
+                    m_ctx->WriteMeshUniforms(cpsSh, cam, kIdentMat, {1.f, 1.f, 1.f, 1.f},
                                              m_ctx->m_ubo3DMapped + psOff, nullptr, 0, &cLight);
 
                     const uint32_t dynOffs[2] = {vsOff, psOff};
@@ -1695,7 +1789,9 @@ void VkTerrainSystem::RenderFoliage(VkCommandBuffer cmd, const CCameraAbiView* c
     if (!g_k2.GetNamedCvarBool(L"vid_foliage", true)) return;
     if (cam && (cam->iFlags & (1 | K2_CAM_NO_WORLD)) != 0) return;
 
-    const int lq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderLightingQuality", 0), 0, 2);
+    const auto& dbg = m_ctx->DebugFlags();
+    const bool showNormals = dbg.showNormals;
+    const int lq = showNormals ? 0 : std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderLightingQuality", 0), 0, 2);
     const int fq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderFalloffQuality", 0), 0, 1);
     const int fogq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderFogQuality", 0), 0, 1);
     const int wq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderWaterQuality", 1), 0, 2);
@@ -1704,6 +1800,8 @@ void VkTerrainSystem::RenderFoliage(VkCommandBuffer cmd, const CCameraAbiView* c
     const bool sso = g_k2.GetNamedCvarBool(L"vid_shaderSmoothSelfOcclude", true);
     const bool fspec = g_k2.GetNamedCvarBool(L"vid_shaderFakeSpec", true);
     const bool fow = m_ctx->IsFogOfWarShaderActive(cam);
+    const uint8_t polyMode = m_ctx->ActivePolyMode(true);
+    const bool folLit = dbg.lighting || showNormals;
 
     const std::vector<std::wstring> commonDefs = BuildCommonDefines(lq, fq, fogq, wq, refl, rim, sso, fspec, fow);
     const std::wstring commonSuf = BuildQualitySuffix(lq, fq, fogq, wq, refl, rim, sso, fspec, fow);
@@ -1711,17 +1809,28 @@ void VkTerrainSystem::RenderFoliage(VkCommandBuffer cmd, const CCameraAbiView* c
     const int32_t vsIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
         L"foliage_color.vsh", false, commonSuf, commonDefs);
     std::vector<std::wstring> psDefs = commonDefs;
-    psDefs.push_back(L"-DLIGHTING=1");
+    psDefs.push_back(folLit ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
     psDefs.push_back(L"-DTEXKILL=1");
-    const int32_t psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
-        L"foliage_color.psh", true, commonSuf + L"#fol_tk1", psDefs);
+    if (showNormals) psDefs.push_back(L"-DVULKAN_DEBUG_NORMALS=1");
+    const std::wstring psSuf = commonSuf + (folLit ? L"#fol_tk1_lit1" : L"#fol_tk1_lit0") +
+        (showNormals ? L"_dbgN" : L"");
+    int32_t psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+        L"foliage_color.psh", true, psSuf, psDefs, showNormals);
     const VkCompiledShader* vsSh = m_ctx->m_shaders->GetShaderSlot(vsIdx, false);
     const VkCompiledShader* psSh = m_ctx->m_shaders->GetShaderSlot(psIdx, true);
+    if ((!psSh || psSh->module == VK_NULL_HANDLE) && showNormals) {
+        std::vector<std::wstring> fbDefs = commonDefs;
+        fbDefs.push_back(folLit ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
+        fbDefs.push_back(L"-DTEXKILL=1");
+        psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+            L"foliage_color.psh", true, commonSuf + L"#fol_tk1_fb", fbDefs);
+        psSh = m_ctx->m_shaders->GetShaderSlot(psIdx, true);
+    }
     if (!vsSh || !psSh) return;
 
     VkPipeline pipe = m_ctx->GetOrCreateMeshPipeline(
         vsSh, psSh, false, true, true, true, K2_BLEND_SRC_ALPHA, K2_BLEND_ONE_MINUS_SRC_ALPHA,
-        true, K2_CULL_NONE, VkContext::VertexLayoutKind::Foliage);
+        true, K2_CULL_NONE, VkContext::VertexLayoutKind::Foliage, polyMode);
     if (pipe == VK_NULL_HANDLE) return;
 
     CVec3f sunDir{0.57735f, 0.57735f, 0.57735f}, amb{0.35f, 0.35f, 0.40f}, sunCol{0.95f, 0.90f, 0.85f};
@@ -1747,7 +1856,7 @@ void VkTerrainSystem::RenderFoliage(VkCommandBuffer cmd, const CCameraAbiView* c
     folLight.sunDir = sunDir;
     folLight.ambient = amb;
     folLight.sunColor = sunCol;
-    folLight.lightingEnabled = true;
+    folLight.lightingEnabled = folLit;
     folLight.customParams = &folCustom;
 
     MaterialPhaseInfo fMatInfo{};
@@ -1814,8 +1923,11 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
                                   VkPipeline& lastPipe, VkDescriptorSet& lastTexSet) {
     if (!m_world || !m_ctx || !m_ctx->m_shaders || !m_ctx->m_ubo3DMapped) return;
     if (cam && (cam->iFlags & 0x80) != 0) return;
+    const auto& dbg = m_ctx->DebugFlags();
+    if (dbg.hideWater) return;
 
-    const int lq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderLightingQuality", 0), 0, 2);
+    const bool showNormals = dbg.showNormals;
+    const int lq = showNormals ? 0 : std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderLightingQuality", 0), 0, 2);
     const int fq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderFalloffQuality", 0), 0, 1);
     const int fogq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderFogQuality", 0), 0, 1);
     const int wq = std::clamp(g_k2.GetNamedCvarInt(L"vid_shaderWaterQuality", 1), 0, 2);
@@ -1825,6 +1937,8 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
     const bool fspec = g_k2.GetNamedCvarBool(L"vid_shaderFakeSpec", true);
     const bool fow = m_ctx->IsFogOfWarShaderActive(cam);
     const bool camNoCull = (cam && (cam->iFlags & K2_CAM_NO_CULL) != 0);
+    const uint8_t polyMode = m_ctx->ActivePolyMode(false);
+    const bool waterLit = dbg.lighting || showNormals;
 
     CVec3f sunDir{0.57735f, 0.57735f, 0.57735f}, amb{0.35f, 0.35f, 0.40f}, sunCol{0.95f, 0.90f, 0.85f};
     g_k2.GetEntityLighting(sunDir, amb, sunCol);
@@ -1841,7 +1955,7 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
     };
     const float watermapSize = 1.0f / std::max(1.0f, static_cast<float>(m_tileHeight) * m_tileSize);
     float defaultWaterZ = 0.0f;
-    HasVisibleWater(defaultWaterZ);
+    HasVisibleWater(defaultWaterZ, cam);
     const float reflHeight = (cam && (cam->vReflectPlane[0] * cam->vReflectPlane[0] +
                                       cam->vReflectPlane[1] * cam->vReflectPlane[1] +
                                       cam->vReflectPlane[2] * cam->vReflectPlane[2]) > 0.06f)
@@ -1855,6 +1969,13 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
         for (int32_t cx = 0; cx < m_waterChunksX; ++cx) {
             const auto& ch = m_waterChunks[static_cast<size_t>(cy) * m_waterChunksX + cx];
             if (!ch.hasVisibleWater || ch.vb == VK_NULL_HANDLE || ch.ib == VK_NULL_HANDLE || ch.batches.empty()) continue;
+            if (!camNoCull && cam && cam->pWorld) {
+                const float wBounds6[6] = {
+                    ch.boundsMin[0], ch.boundsMin[1], ch.boundsMin[2],
+                    ch.boundsMax[0], ch.boundsMax[1], ch.boundsMax[2]
+                };
+                if (!g_k2.IsSceneAABBVisible(wBounds6)) continue;
+            }
 
             float worldMat[16] = {
                 1.f, 0.f, 0.f, 0.f,
@@ -1885,10 +2006,19 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
 
                 const int32_t vsIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(vsName, false, commonSuf, commonDefs);
                 std::vector<std::wstring> psDefs = commonDefs;
-                psDefs.push_back(L"-DLIGHTING=1");
-                const int32_t psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(psName, true, commonSuf + L"#wlit1", psDefs);
+                psDefs.push_back(waterLit ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
+                if (showNormals) psDefs.push_back(L"-DVULKAN_DEBUG_NORMALS=1");
+                int32_t psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(
+                    psName, true, commonSuf + (waterLit ? L"#wlit1" : L"#wlit0") + (showNormals ? L"_dbgN" : L""),
+                    psDefs, showNormals);
                 const VkCompiledShader* vsSh = m_ctx->m_shaders->GetShaderSlot(vsIdx, false);
                 const VkCompiledShader* psSh = m_ctx->m_shaders->GetShaderSlot(psIdx, true);
+                if ((!psSh || psSh->module == VK_NULL_HANDLE) && showNormals) {
+                    std::vector<std::wstring> fbDefs = commonDefs;
+                    fbDefs.push_back(waterLit ? L"-DLIGHTING=1" : L"-DLIGHTING=0");
+                    psIdx = m_ctx->m_shaders->CompileBuiltinOrFileWithDefines(psName, true, commonSuf + L"#wlit1", fbDefs);
+                    psSh = m_ctx->m_shaders->GetShaderSlot(psIdx, true);
+                }
                 if (!vsSh || !psSh) continue;
 
                 const uint8_t effCull = camNoCull
@@ -1902,7 +2032,7 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
 
                 VkPipeline pipe = m_ctx->GetOrCreateMeshPipeline(
                     vsSh, psSh, false, depthTest, depthWrite, blendEn, srcBlend, dstBlend,
-                    true, effCull, VkContext::VertexLayoutKind::Water);
+                    true, effCull, VkContext::VertexLayoutKind::Water, polyMode);
                 if (pipe == VK_NULL_HANDLE) continue;
                 if (pipe != lastPipe) {
                     ::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -1959,7 +2089,7 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
                 wLight.specLevel = wMat.valid ? wMat.specularLevel : 0.8f;
                 wLight.glossiness = wMat.valid ? wMat.glossiness : 4500.0f;
                 wLight.reflect = wMat.valid ? wMat.reflect : 1.0f;
-                wLight.lightingEnabled = true;
+                wLight.lightingEnabled = dbg.lighting;
                 wLight.customParams = &wCustom;
                 if (wMat.valid) {
                     std::memcpy(wLight.diffuseColor, wMat.diffuseColor, sizeof(wLight.diffuseColor));
@@ -1995,6 +2125,92 @@ void VkTerrainSystem::RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam
                     lastTexSet = texSet;
                 }
                 ::vkCmdDrawIndexed(cmd, wb.indexCount, 1, wb.indexOffset, 0, 0);
+            }
+        }
+    }
+}
+
+void VkTerrainSystem::RenderDebugOverlays(const CCameraAbiView* cam) {
+    if (!m_world || !m_ctx || !cam || (cam->iFlags & (1 | K2_CAM_NO_WORLD)) != 0) return;
+    const auto& dbg = m_ctx->DebugFlags();
+    if (!dbg.terrainShowGrid && !dbg.terrainShowNormals) return;
+
+    K2Bridge::WorldInfo wi{};
+    if (!g_k2.QueryWorldInfo(m_world, wi) || !wi.heightMap || m_tileWidth <= 0 || m_tileHeight <= 0) return;
+
+    float focusX = cam->v3Origin[0] + cam->vAxisForward[0] * 1200.0f;
+    float focusY = cam->v3Origin[1] + cam->vAxisForward[1] * 1200.0f;
+    if (std::fabs(cam->vAxisForward[2]) > 0.05f) {
+        const float midX = static_cast<float>(m_tileWidth) * m_tileSize * 0.5f;
+        const float midY = static_cast<float>(m_tileHeight) * m_tileSize * 0.5f;
+        const float refZ = g_k2.GetHeightGridPoint(
+            wi.heightMap,
+            std::clamp(static_cast<int32_t>(midX / m_tileSize), 0, m_tileWidth),
+            std::clamp(static_cast<int32_t>(midY / m_tileSize), 0, m_tileHeight));
+        const float t = (refZ - cam->v3Origin[2]) / cam->vAxisForward[2];
+        if (t > 10.0f && t < 8000.0f) {
+            focusX = cam->v3Origin[0] + cam->vAxisForward[0] * t;
+            focusY = cam->v3Origin[1] + cam->vAxisForward[1] * t;
+        }
+    }
+
+    const int32_t centerTx = std::clamp(static_cast<int32_t>(focusX / m_tileSize), 0, m_tileWidth);
+    const int32_t centerTy = std::clamp(static_cast<int32_t>(focusY / m_tileSize), 0, m_tileHeight);
+
+    if (dbg.terrainShowGrid) {
+        constexpr int32_t kGridRad = 26;
+        const int32_t x0 = std::max(0, centerTx - kGridRad);
+        const int32_t x1 = std::min(m_tileWidth, centerTx + kGridRad);
+        const int32_t y0 = std::max(0, centerTy - kGridRad);
+        const int32_t y1 = std::min(m_tileHeight, centerTy + kGridRad);
+        const CVec4f tileCol{0.18f, 0.85f, 0.35f, 0.50f};
+        const CVec4f majorCol{0.95f, 0.85f, 0.20f, 0.85f};
+        const CVec4f chunkCol{0.20f, 0.90f, 1.00f, 0.95f};
+        const int32_t cs = std::max(1, m_terrainChunkSize);
+
+        auto drawSeg = [&](int32_t ax, int32_t ay, int32_t bx, int32_t by, const CVec4f& col) {
+            const float ha = g_k2.GetHeightGridPoint(wi.heightMap, ax, ay) + 1.5f;
+            const float hb = g_k2.GetHeightGridPoint(wi.heightMap, bx, by) + 1.5f;
+            const CVec2f sa = VkContext::ProjectWorldToScreen(cam, {static_cast<float>(ax) * m_tileSize, static_cast<float>(ay) * m_tileSize, ha});
+            const CVec2f sb = VkContext::ProjectWorldToScreen(cam, {static_cast<float>(bx) * m_tileSize, static_cast<float>(by) * m_tileSize, hb});
+            if ((sa.x != 0.0f || sa.y != 0.0f) && (sb.x != 0.0f || sb.y != 0.0f)) {
+                m_ctx->Queue2dLine(sa, sb, col, col);
+            }
+        };
+
+        for (int32_t ty = y0; ty <= y1; ++ty) {
+            const CVec4f& col = ((ty % cs) == 0) ? chunkCol : (((ty & 3) == 0) ? majorCol : tileCol);
+            for (int32_t tx = x0; tx < x1; ++tx) {
+                drawSeg(tx, ty, tx + 1, ty, col);
+            }
+        }
+        for (int32_t tx = x0; tx <= x1; ++tx) {
+            const CVec4f& col = ((tx % cs) == 0) ? chunkCol : (((tx & 3) == 0) ? majorCol : tileCol);
+            for (int32_t ty = y0; ty < y1; ++ty) {
+                drawSeg(tx, ty, tx, ty + 1, col);
+            }
+        }
+    }
+
+    if (dbg.terrainShowNormals && wi.normalMap) {
+        constexpr int32_t kNormRad = 22;
+        const int32_t x0 = std::max(0, centerTx - kNormRad);
+        const int32_t x1 = std::min(m_tileWidth, centerTx + kNormRad);
+        const int32_t y0 = std::max(0, centerTy - kNormRad);
+        const int32_t y1 = std::min(m_tileHeight, centerTy + kNormRad);
+        const CVec4f baseCol{0.15f, 0.90f, 1.00f, 0.90f};
+        const CVec4f tipCol{1.00f, 0.25f, 0.85f, 0.95f};
+        for (int32_t ty = y0; ty <= y1; ty += 2) {
+            for (int32_t tx = x0; tx <= x1; tx += 2) {
+                const float h = g_k2.GetHeightGridPoint(wi.heightMap, tx, ty);
+                const CVec3f n = g_k2.GetVertexNormal(wi.normalMap, tx, ty);
+                const float wx = static_cast<float>(tx) * m_tileSize;
+                const float wy = static_cast<float>(ty) * m_tileSize;
+                const CVec2f s0 = VkContext::ProjectWorldToScreen(cam, {wx, wy, h});
+                const CVec2f s1 = VkContext::ProjectWorldToScreen(cam, {wx + n.x * 32.0f, wy + n.y * 32.0f, h + n.z * 32.0f});
+                if ((s0.x != 0.0f || s0.y != 0.0f) && (s1.x != 0.0f || s1.y != 0.0f)) {
+                    m_ctx->Queue2dLine(s0, s1, baseCol, tipCol);
+                }
             }
         }
     }

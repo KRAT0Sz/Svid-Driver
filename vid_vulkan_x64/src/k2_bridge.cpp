@@ -58,6 +58,13 @@ void K2Bridge::InitConsole() {
 }
 
 void K2Bridge::ShutdownConsole() {
+    for (auto& kv : m_paramNameCache) {
+        FreeWString(&kv.second);
+    }
+    m_paramNameCache.clear();
+    m_cvarPtrCache.clear();
+    m_exportAddrCache.clear();
+
     std::lock_guard<std::mutex> lock(m_logMutex);
     if (stdout) std::fflush(stdout);
     if (stderr) std::fflush(stderr);
@@ -98,6 +105,8 @@ bool K2Bridge::Init() {
         ::GetProcAddress(m_hK2, "?pFileManager@@3PEAVCFileManager@@EA"));
     m_pfnFileExists = reinterpret_cast<FnFileExists>(
         ::GetProcAddress(m_hK2, "?Exists@CFileManager@@QEAA_NAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@H0@Z"));
+    m_pfnSanitizePath = reinterpret_cast<FnSanitizePath>(
+        ::GetProcAddress(m_hK2, "?SanitizePath@CFileManager@@QEBA?AV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@AEBV23@_N@Z"));
     m_pTsNull = reinterpret_cast<const K2WString*>(
         ::GetProcAddress(m_hK2, "?TSNULL@@3V?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@B"));
     m_ppSceneManager = reinterpret_cast<void**>(
@@ -223,6 +232,15 @@ bool K2Bridge::Init() {
         ::GetProcAddress(m_hK2, "?GetFoliageSize@CVertexFoliageMap@@QEAAAEBV?$CVec3@M@@HHH@Z"));
     m_pfnFoliageVariance = reinterpret_cast<FnFoliageVec3Ref>(
         ::GetProcAddress(m_hK2, "?GetFoliageVariance@CVertexFoliageMap@@QEAAAEBV?$CVec3@M@@HHH@Z"));
+
+    m_pfnCvarFind = reinterpret_cast<FnCvarFind>(
+        ::GetProcAddress(m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    m_pfnCvarGetInt = reinterpret_cast<FnCvarGetInt>(
+        ::GetProcAddress(m_hK2, "?GetInteger@ICvar@@QEBAHXZ"));
+    m_pfnCvarGetBool = reinterpret_cast<FnCvarGetBool>(
+        ::GetProcAddress(m_hK2, "?GetBool@ICvar@@QEBA_NXZ"));
+    m_pfnCvarGetFlt = reinterpret_cast<FnCvarGetFlt>(
+        ::GetProcAddress(m_hK2, "?GetFloat@ICvar@@QEBAMXZ"));
     return true;
 }
 
@@ -391,11 +409,27 @@ void K2Bridge::LogWarning(const wchar_t* msg) const {
     WriteLogLine(L"[vid_vulkan_x64][WARN] ", msg, true);
 }
 
-bool K2Bridge::TextureAssetExists(const K2WString& filename, int flags) const {
+std::wstring K2Bridge::SanitizePath(const K2WString& filename, bool resolveCwd) const {
+    if (!m_ppFileManager || !*m_ppFileManager || !m_pfnSanitizePath) {
+        return ReadWString(filename);
+    }
+    K2WString out{};
+    out.storage.heap_ptr = nullptr;
+    out.storage.inline_buf[0] = L'\0';
+    out.size = 0;
+    out.capacity = 7;
+    m_pfnSanitizePath(*m_ppFileManager, &out, filename, resolveCwd);
+    std::wstring res = ReadWString(out);
+    FreeWString(&out);
+    return res;
+}
+
+bool K2Bridge::TextureAssetExists(const K2WString& filename, int /*flags*/) const {
     if (!m_ppFileManager || !*m_ppFileManager || !m_pfnFileExists || !m_pTsNull) {
         return false;
     }
-    return m_pfnFileExists(*m_ppFileManager, filename, flags, *m_pTsNull);
+    // D3D9 passes iMode=0 to CFileManager::Exists (not uiTextureFlags).
+    return m_pfnFileExists(*m_ppFileManager, filename, 0, *m_pTsNull);
 }
 
 bool K2Bridge::LoadBitmapFromK2(const K2WString& filename, CBitmapAbiView* outBmp, bool monoAsAlpha) const {
@@ -474,10 +508,14 @@ bool K2Bridge::ParsePhasePtr(const uint8_t* phaseBytes, MaterialPhaseInfo& outIn
     outInfo = {};
     if (!phaseBytes) return false;
 
-    std::memcpy(&outInfo.srcBlend, phaseBytes + 0x54, sizeof(int32_t));
-    std::memcpy(&outInfo.dstBlend, phaseBytes + 0x58, sizeof(int32_t));
-    std::memcpy(&outInfo.cullMode, phaseBytes + 0x60, sizeof(int32_t));
-    std::memcpy(&outInfo.flags,    phaseBytes + 0x6c, sizeof(int32_t));
+    std::memcpy(&outInfo.srcBlend,  phaseBytes + 0x54, sizeof(int32_t));
+    std::memcpy(&outInfo.dstBlend,  phaseBytes + 0x58, sizeof(int32_t));
+    std::memcpy(&outInfo.depthBias, phaseBytes + 0x5c, sizeof(int32_t));
+    std::memcpy(&outInfo.cullMode,  phaseBytes + 0x60, sizeof(int32_t));
+    std::memcpy(&outInfo.layer,     phaseBytes + 0x64, sizeof(int32_t));
+    std::memcpy(&outInfo.flags,     phaseBytes + 0x6c, sizeof(int32_t));
+    outInfo.depthSlopeBias = (outInfo.flags & 0x20) != 0;
+    outInfo.alphaTest      = (outInfo.flags & 0x04) != 0;
 
     auto toLowerAscii = [](const std::wstring& ws) -> std::string {
         std::string s;
@@ -497,6 +535,8 @@ bool K2Bridge::ParsePhasePtr(const uint8_t* phaseBytes, MaterialPhaseInfo& outIn
 
     outInfo.vsName = toLowerWide(ReadWString(*reinterpret_cast<const K2WString*>(phaseBytes + 0x08)));
     outInfo.psName = toLowerWide(ReadWString(*reinterpret_cast<const K2WString*>(phaseBytes + 0x30)));
+    outInfo.isLitEffect = (outInfo.vsName.find(L"effect_lit") != std::wstring::npos ||
+                           outInfo.psName.find(L"effect_lit") != std::wstring::npos);
 
     const uint8_t* sampFirst = nullptr;
     const uint8_t* sampLast = nullptr;
@@ -710,15 +750,21 @@ bool K2Bridge::QueryMaterialParameter(ResHandle hMaterial, const char* paramName
     const void* mat = m_pfnGetMaterial(*m_ppResourceManager, hMaterial);
     if (!mat) return false;
 
-    std::wstring wName;
-    for (const char* p = paramName; *p; ++p) {
-        wName.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+    thread_local std::string s_paramKey;
+    s_paramKey.assign(paramName);
+    auto itKey = m_paramNameCache.find(s_paramKey);
+    if (itKey == m_paramNameCache.end()) {
+        std::wstring wName;
+        wName.reserve(s_paramKey.size());
+        for (const char c : s_paramKey) {
+            wName.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+        }
+        K2WString k2Name{};
+        k2Name.capacity = 7;
+        AssignWString(&k2Name, wName.c_str());
+        itKey = m_paramNameCache.emplace(s_paramKey, k2Name).first;
     }
-    K2WString k2Name{};
-    k2Name.capacity = 7;
-    AssignWString(&k2Name, wName.c_str());
-    const void* param = m_pfnMatGetParam(mat, k2Name);
-    FreeWString(&k2Name);
+    const void* param = m_pfnMatGetParam(mat, itKey->second);
     if (!param) return false;
 
     int32_t pType = 0;
@@ -765,24 +811,28 @@ ResHandle K2Bridge::GetMeshMaterialHandle(CIModelAbiView* modelData, uint32_t hS
     const uint32_t numSkins = static_cast<uint32_t>(skinsLast - skinsFirst);
     if (hSkin >= numSkins) hSkin = 0;
 
-    if (m_pfnLoadSkinMaterials) {
-        m_pfnLoadSkinMaterials(modelData, hSkin);
-    }
-
-    const auto* skinBytes = static_cast<const uint8_t*>(skinsFirst[hSkin]);
-    if (!skinBytes) return 0xffffffffu;
-
-    const uint8_t* refsFirst = nullptr;
-    const uint8_t* refsLast = nullptr;
-    std::memcpy(&refsFirst, skinBytes + 0x48, sizeof(refsFirst));
-    std::memcpy(&refsLast,  skinBytes + 0x50, sizeof(refsLast));
-    if (!refsFirst || !refsLast || refsLast <= refsFirst) return 0xffffffffu;
-
-    const uint32_t numRefs = static_cast<uint32_t>((refsLast - refsFirst) / 0x28);
-    if (meshIdx >= numRefs) return 0xffffffffu;
+    auto readHandleFromSkin = [&](ResHandle& outMat) -> bool {
+        const auto* skinBytes = static_cast<const uint8_t*>(skinsFirst[hSkin]);
+        if (!skinBytes) return false;
+        const uint8_t* refsFirst = nullptr;
+        const uint8_t* refsLast = nullptr;
+        std::memcpy(&refsFirst, skinBytes + 0x48, sizeof(refsFirst));
+        std::memcpy(&refsLast,  skinBytes + 0x50, sizeof(refsLast));
+        if (!refsFirst || !refsLast || refsLast <= refsFirst) return false;
+        const uint32_t numRefs = static_cast<uint32_t>((refsLast - refsFirst) / 0x28);
+        if (meshIdx >= numRefs) return false;
+        std::memcpy(&outMat, refsFirst + static_cast<size_t>(meshIdx) * 0x28 + 0x20, sizeof(outMat));
+        return true;
+    };
 
     ResHandle hMaterial = 0xffffffffu;
-    std::memcpy(&hMaterial, refsFirst + static_cast<size_t>(meshIdx) * 0x28 + 0x20, sizeof(hMaterial));
+    if (readHandleFromSkin(hMaterial) && hMaterial != 0xffffffffu && hMaterial != 0u) {
+        return hMaterial;
+    }
+    if (m_pfnLoadSkinMaterials) {
+        m_pfnLoadSkinMaterials(modelData, hSkin);
+        readHandleFromSkin(hMaterial);
+    }
     return hMaterial;
 }
 
@@ -903,10 +953,73 @@ bool K2Bridge::BuildBoneNameMapping(const CIModelAbiView* modelData,
     return true;
 }
 
-int K2Bridge::GetCvarInt(const char* mangledExport, int fallback) const {
-    if (!m_hK2 || !mangledExport) return fallback;
+bool K2Bridge::GetK2ModelBoneInfo(const CIModelAbiView* modelData, uint32_t boneIdx,
+                                  std::wstring& outName, int32_t& outParent) const {
+    outName.clear();
+    outParent = -1;
+    if (!modelData || modelData->iType != 0) return false;
+    if (boneIdx >= GetK2ModelNumBones(modelData)) return false;
+    const uint8_t* boneBytes = nullptr;
+    if (m_pfnGetBone) {
+        boneBytes = static_cast<const uint8_t*>(m_pfnGetBone(modelData, boneIdx));
+    } else {
+        const uint8_t* first = nullptr;
+        std::memcpy(&first, reinterpret_cast<const uint8_t*>(modelData) + 0x170, sizeof(first));
+        if (first) boneBytes = first + static_cast<size_t>(boneIdx) * 0x78u;
+    }
+    if (!boneBytes) return false;
+    K2WString s{};
+    std::memcpy(&s, boneBytes + 0x08, sizeof(s));
+    outName = ReadWString(s);
+    std::memcpy(&outParent, boneBytes + 0x40, sizeof(outParent));
+    return true;
+}
+
+bool K2Bridge::GetModelBounds(const CIModelAbiView* modelData, float outBounds6[6]) const {
+    if (!modelData || !outBounds6) return false;
+    std::memcpy(outBounds6, reinterpret_cast<const uint8_t*>(modelData) + 0x48, sizeof(float) * 6u);
+    return true;
+}
+
+const uint8_t* K2Bridge::FindExportCached(const char* mangledExport) const {
+    if (!m_hK2 || !mangledExport) return nullptr;
+    thread_local std::string s_expKey;
+    s_expKey.assign(mangledExport);
+    if (auto it = m_exportAddrCache.find(s_expKey); it != m_exportAddrCache.end()) {
+        return it->second;
+    }
     const auto* base = static_cast<const uint8_t*>(
         static_cast<const void*>(::GetProcAddress(m_hK2, mangledExport)));
+    if (base) {
+        m_exportAddrCache.emplace(s_expKey, base);
+    }
+    return base;
+}
+
+void* K2Bridge::FindCvarCached(const wchar_t* name) const {
+    if (!m_hK2 || !name || !m_pfnCvarFind || !m_pfnHeapMalloc || !m_pfnHeapFree ||
+        !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
+        return nullptr;
+    }
+    thread_local std::wstring s_cvarKey;
+    s_cvarKey.assign(name);
+    if (auto it = m_cvarPtrCache.find(s_cvarKey); it != m_cvarPtrCache.end()) {
+        return it->second;
+    }
+    K2WString k2s{};
+    k2s.storage.inline_buf[0] = L'\0';
+    k2s.capacity = 7;
+    AssignWString(&k2s, name);
+    void* ptr = m_pfnCvarFind(k2s);
+    FreeWString(&k2s);
+    if (ptr) {
+        m_cvarPtrCache.emplace(s_cvarKey, ptr);
+    }
+    return ptr;
+}
+
+int K2Bridge::GetCvarInt(const char* mangledExport, int fallback) const {
+    const auto* base = FindExportCached(mangledExport);
     if (!base) return fallback;
     int32_t val = fallback;
     std::memcpy(&val, base + 0x1cc, sizeof(val));
@@ -914,17 +1027,13 @@ int K2Bridge::GetCvarInt(const char* mangledExport, int fallback) const {
 }
 
 bool K2Bridge::GetCvarBool(const char* mangledExport, bool fallback) const {
-    if (!m_hK2 || !mangledExport) return fallback;
-    const auto* base = static_cast<const uint8_t*>(
-        static_cast<const void*>(::GetProcAddress(m_hK2, mangledExport)));
+    const auto* base = FindExportCached(mangledExport);
     if (!base) return fallback;
     return base[0x1c9] != 0;
 }
 
 float K2Bridge::GetCvarFloat(const char* mangledExport, float fallback) const {
-    if (!m_hK2 || !mangledExport) return fallback;
-    const auto* base = static_cast<const uint8_t*>(
-        static_cast<const void*>(::GetProcAddress(m_hK2, mangledExport)));
+    const auto* base = FindExportCached(mangledExport);
     if (!base) return fallback;
     float val = fallback;
     std::memcpy(&val, base + 0x1cc, sizeof(val));
@@ -932,9 +1041,7 @@ float K2Bridge::GetCvarFloat(const char* mangledExport, float fallback) const {
 }
 
 bool K2Bridge::GetCvarUIntArray2(const char* mangledExport, uint32_t& outA, uint32_t& outB) const {
-    if (!m_hK2 || !mangledExport) return false;
-    const auto* base = static_cast<const uint8_t*>(
-        static_cast<const void*>(::GetProcAddress(m_hK2, mangledExport)));
+    const auto* base = FindExportCached(mangledExport);
     if (!base) return false;
     const uint32_t* first = nullptr;
     const uint32_t* last = nullptr;
@@ -962,30 +1069,30 @@ void K2Bridge::RegisterEngineCvars() const {
         m_hK2, "?CreateFloat@ICvar@@SAPEAV?$CCvar@MM@@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@MH@Z"));
     if (!pfnFind || !pfnCreateInt || !pfnCreateBool) return;
 
-    constexpr int kCvarSaveConfig = 0x100;
-    auto ensureInt = [&](const wchar_t* name, int defVal) {
+    static constexpr int kCvarSaveConfig = 0x100;
+    auto ensureInt = [&](const wchar_t* name, int defVal, int flags = kCvarSaveConfig) {
         K2WString k2s{};
         k2s.storage.inline_buf[0] = L'\0';
         k2s.capacity = 7;
         AssignWString(&k2s, name);
-        if (!pfnFind(k2s)) pfnCreateInt(k2s, defVal, kCvarSaveConfig);
+        if (!pfnFind(k2s)) pfnCreateInt(k2s, defVal, flags);
         FreeWString(&k2s);
     };
-    auto ensureBool = [&](const wchar_t* name, bool defVal) {
+    auto ensureBool = [&](const wchar_t* name, bool defVal, int flags = kCvarSaveConfig) {
         K2WString k2s{};
         k2s.storage.inline_buf[0] = L'\0';
         k2s.capacity = 7;
         AssignWString(&k2s, name);
-        if (!pfnFind(k2s)) pfnCreateBool(k2s, defVal, kCvarSaveConfig);
+        if (!pfnFind(k2s)) pfnCreateBool(k2s, defVal, flags);
         FreeWString(&k2s);
     };
-    auto ensureFloat = [&](const wchar_t* name, float defVal) {
+    auto ensureFloat = [&](const wchar_t* name, float defVal, int flags = kCvarSaveConfig) {
         if (!pfnCreateFloat) return;
         K2WString k2s{};
         k2s.storage.inline_buf[0] = L'\0';
         k2s.capacity = 7;
         AssignWString(&k2s, name);
-        if (!pfnFind(k2s)) pfnCreateFloat(k2s, defVal, kCvarSaveConfig);
+        if (!pfnFind(k2s)) pfnCreateFloat(k2s, defVal, flags);
         FreeWString(&k2s);
     };
 
@@ -1013,30 +1120,34 @@ void K2Bridge::RegisterEngineCvars() const {
     ensureFloat(L"vid_foliageAnimateStrength", 10.0f);
     ensureFloat(L"vid_foliageFalloffDistance", 128.0f);
     ensureFloat(L"vid_foliageMaxSlope", 0.7f);
+
+    // Graphics & debugging CVars matching vid_d3d9 / test_suite_server_more
+    ensureBool(L"gfx_wireframe", false, 0);
+    ensureBool(L"vid_foliageWireframe", false, 0);
+    ensureBool(L"gfx_points", false, 0);
+    ensureBool(L"vid_drawBones", false, 0);
+    ensureBool(L"vid_drawBoneNames", false, 0);
+    ensureBool(L"vid_hideTerrain", false, 0);
+    ensureBool(L"vid_hideWater", false, 0);
+    ensureBool(L"vid_terrainShowNormals", false, 0);
+    ensureBool(L"vid_terrainCliffs", true);
+    ensureBool(L"vid_terrainLayer1", true);
+    ensureBool(L"vid_terrainLayer2", true);
+    ensureBool(L"vid_drawParticleSystems", true);
+    ensureBool(L"gfx_lighting", true);
+    ensureBool(L"gfx_normals", false, 0);
+    ensureBool(L"vid_drawMeshNames", false, 0);
+    ensureBool(L"vid_drawModelBounds", false, 0);
+    ensureInt(L"gfx_textures", 0, 0);
+    ensureBool(L"vid_terrainShowGrid", false, 0);
+    ensureBool(L"gfx_sky", true);
+    ensureInt(L"gl_swapInterval", 0);
 }
 
 float K2Bridge::GetNamedCvarFloat(const wchar_t* name, float fallback) const {
-    if (!m_hK2 || !name || !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
-        return fallback;
-    }
-    using FnFind = void* (*)(const K2WString&);
-    using FnGetFloat = float (*)(const K2WString&);
-    auto pfnFind = reinterpret_cast<FnFind>(::GetProcAddress(
-        m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
-    auto pfnGetFloat = reinterpret_cast<FnGetFloat>(::GetProcAddress(
-        m_hK2, "?GetFloat@ICvar@@SAMAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
-    if (!pfnFind || !pfnGetFloat) return fallback;
-
-    K2WString k2s{};
-    k2s.storage.inline_buf[0] = L'\0';
-    k2s.capacity = 7;
-    AssignWString(&k2s, name);
-    float res = fallback;
-    if (pfnFind(k2s)) {
-        res = pfnGetFloat(k2s);
-    }
-    FreeWString(&k2s);
-    return res;
+    if (!m_pfnCvarGetFlt) return fallback;
+    const void* cvar = FindCvarCached(name);
+    return cvar ? m_pfnCvarGetFlt(cvar) : fallback;
 }
 
 bool K2Bridge::GetTerrainLighting(CVec3f& outAmbient, CVec3f& outSunColor) const {
@@ -1287,51 +1398,15 @@ CVec3f K2Bridge::FoliageGetVariance(void* vfmap, int32_t gx, int32_t gy, int32_t
 }
 
 int K2Bridge::GetNamedCvarInt(const wchar_t* name, int fallback) const {
-    if (!m_hK2 || !name || !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
-        return fallback;
-    }
-    using FnFind = void* (*)(const K2WString&);
-    using FnGetInt = int (*)(const K2WString&);
-    auto pfnFind = reinterpret_cast<FnFind>(::GetProcAddress(
-        m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
-    auto pfnGetInt = reinterpret_cast<FnGetInt>(::GetProcAddress(
-        m_hK2, "?GetInteger@ICvar@@SAHAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
-    if (!pfnFind || !pfnGetInt) return fallback;
-
-    K2WString k2s{};
-    k2s.storage.inline_buf[0] = L'\0';
-    k2s.capacity = 7;
-    AssignWString(&k2s, name);
-    int res = fallback;
-    if (pfnFind(k2s)) {
-        res = pfnGetInt(k2s);
-    }
-    FreeWString(&k2s);
-    return res;
+    if (!m_pfnCvarGetInt) return fallback;
+    const void* cvar = FindCvarCached(name);
+    return cvar ? m_pfnCvarGetInt(cvar) : fallback;
 }
 
 bool K2Bridge::GetNamedCvarBool(const wchar_t* name, bool fallback) const {
-    if (!m_hK2 || !name || !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
-        return fallback;
-    }
-    using FnFind = void* (*)(const K2WString&);
-    using FnGetBool = bool (*)(const K2WString&);
-    auto pfnFind = reinterpret_cast<FnFind>(::GetProcAddress(
-        m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
-    auto pfnGetBool = reinterpret_cast<FnGetBool>(::GetProcAddress(
-        m_hK2, "?GetBool@ICvar@@SA_NAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
-    if (!pfnFind || !pfnGetBool) return fallback;
-
-    K2WString k2s{};
-    k2s.storage.inline_buf[0] = L'\0';
-    k2s.capacity = 7;
-    AssignWString(&k2s, name);
-    bool res = fallback;
-    if (pfnFind(k2s)) {
-        res = pfnGetBool(k2s);
-    }
-    FreeWString(&k2s);
-    return res;
+    if (!m_pfnCvarGetBool) return fallback;
+    const void* cvar = FindCvarCached(name);
+    return cvar ? m_pfnCvarGetBool(cvar) : fallback;
 }
 
 bool K2Bridge::SetCvarUIntArray2(const char* mangledExport, uint32_t a, uint32_t b) const {

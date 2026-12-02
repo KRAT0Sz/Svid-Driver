@@ -10,10 +10,56 @@
 
 namespace hon_vk {
 
+enum class ShaderUniformKind : uint8_t {
+    Unknown = 0,
+    WorldViewProj,
+    WorldViewOffset,
+    WorldView,
+    ViewProj,
+    World,
+    View,
+    Proj,
+    FowProj,
+    SceneProj,
+    SceneVec,
+    WorldRotate,
+    WorldInverseRotate,
+    WorldViewRotate,
+    Time,
+    ViewUp,
+    SunPositionWorld,
+    SunPositionView,
+    Ambient,
+    SunColor,
+    DiffuseColor,
+    ObjectColor,
+    Color,
+    Spec,
+    SpecularLevel,
+    TeamColor,
+    Reflect,
+    ReflectScale,
+    ReflectColor,
+    ReflectFresnel,
+    GlowBrightness,
+    Speed,
+    Delay,
+    TexRotate,
+    RimAlpha,
+    CameraPosition,
+    CameraPositionWorld,
+    CameraForward,
+    CameraRight,
+    CameraUp,
+    Bones,
+};
+
 struct ShaderUniformField {
-    std::string name;
-    uint32_t    offset = 0;
-    uint32_t    size = 0;
+    std::string       name;
+    uint32_t          offset = 0;
+    uint32_t          size = 0;
+    ShaderUniformKind kind = ShaderUniformKind::Unknown;
+    bool              skipMaterialQuery = false;
 };
 
 struct ShaderSamplerBinding {
@@ -36,6 +82,9 @@ struct VkCompiledShader {
     VkShaderModule module = VK_NULL_HANDLE;
     std::vector<uint32_t> spirv;
     uint32_t      globalsSize = 0;
+    uint32_t      clearBytes = 0;
+    uint32_t      bonesOffset = 0;
+    bool          hasBones = false;
     uint32_t      globalsBinding = 0;
     std::vector<ShaderUniformField>   uniforms;
     std::vector<ShaderSamplerBinding> samplers;

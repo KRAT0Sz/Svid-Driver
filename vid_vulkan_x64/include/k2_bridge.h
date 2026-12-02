@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hon_vk {
@@ -34,7 +35,12 @@ struct MaterialPhaseInfo {
     int32_t          srcBlend = K2_BLEND_SRC_ALPHA;
     int32_t          dstBlend = K2_BLEND_ONE_MINUS_SRC_ALPHA;
     int32_t          cullMode = K2_CULL_BACK;
+    int32_t          depthBias = 0;
+    int32_t          layer = 0;
     int32_t          flags = 0;
+    bool             depthSlopeBias = false;
+    bool             alphaTest = false;
+    bool             isLitEffect = false;
     int32_t          diffuseTexIndex = -1;
     int32_t          revealTexIndex = -1;
     int32_t          normalTexIndex = -1;
@@ -74,6 +80,7 @@ public:
                              int32_t& outW, int32_t& outH, int32_t& outBmpType,
                              int32_t& outHotX, int32_t& outHotY) const;
 
+    std::wstring SanitizePath(const K2WString& filename, bool resolveCwd = true) const;
     bool  TextureAssetExists(const K2WString& filename, int flags = 0) const;
     bool  LoadBitmapFromK2(const K2WString& filename, CBitmapAbiView* outBmp, bool monoAsAlpha = false) const;
     void  FreeBitmapFromK2(CBitmapAbiView* bmp) const;
@@ -95,6 +102,9 @@ public:
     bool           BuildBoneNameMapping(const CIModelAbiView* modelData,
                                         const CIModelAbiView* skelModelData,
                                         std::vector<int32_t>& outMapping) const;
+    bool           GetK2ModelBoneInfo(const CIModelAbiView* modelData, uint32_t boneIdx,
+                                      std::wstring& outName, int32_t& outParent) const;
+    bool           GetModelBounds(const CIModelAbiView* modelData, float outBounds6[6]) const;
     void    FreeWString(K2WString* dst) const;
     bool    AppendWStringToK2Vector(K2Vector<K2WString>& vec, const wchar_t* src) const;
 
@@ -175,6 +185,8 @@ public:
 private:
     void WriteLogLine(const wchar_t* prefix, const wchar_t* msg, bool isWarning) const;
     bool ParsePhasePtr(const uint8_t* phaseBytes, MaterialPhaseInfo& outInfo) const;
+    void* FindCvarCached(const wchar_t* name) const;
+    const uint8_t* FindExportCached(const char* mangledExport) const;
 
     bool               m_consoleInitialized = false;
     bool               m_ownsConsole = false;
@@ -186,8 +198,9 @@ private:
     using FnHeapFree   = void  (*)(void* heapMgr, void* ptr);
     using FnBitmapCtor = void  (*)(CBitmapAbiView*);
     using FnBitmapDtor = void  (*)(CBitmapAbiView*);
-    using FnBitmapLoad = bool  (*)(CBitmapAbiView*, const K2WString&, bool);
-    using FnFileExists = bool  (*)(void* fileMgr, const K2WString&, int, const K2WString&);
+    using FnBitmapLoad   = bool  (*)(CBitmapAbiView*, const K2WString&, bool);
+    using FnFileExists   = bool  (*)(void* fileMgr, const K2WString&, int, const K2WString&);
+    using FnSanitizePath = K2WString* (*)(void* fileMgr, K2WString* outResult, const K2WString& path, bool resolveCwd);
     using FnGetTexture  = void* (*)(void* resMgr, ResHandle hTexture);
     using FnGetMaterial = void* (*)(void* resMgr, ResHandle hMaterial);
     using FnMatHasPhase = bool  (*)(const void* mat, int phase);
@@ -219,6 +232,7 @@ private:
     FnBitmapLoad     m_pfnBmpLoad        = nullptr;
     void**           m_ppFileManager     = nullptr;
     FnFileExists     m_pfnFileExists     = nullptr;
+    FnSanitizePath   m_pfnSanitizePath   = nullptr;
     const K2WString* m_pTsNull           = nullptr;
     void**           m_ppSceneManager    = nullptr;
     void**           m_ppK2System        = nullptr;
@@ -305,6 +319,19 @@ private:
     FnFoliageDensity   m_pfnFoliageDensity     = nullptr;
     FnFoliageVec3Ref   m_pfnFoliageSize        = nullptr;
     FnFoliageVec3Ref   m_pfnFoliageVariance    = nullptr;
+
+    using FnCvarFind    = void* (*)(const K2WString&);
+    using FnCvarGetInt  = int (*)(const void* cvar);
+    using FnCvarGetBool = bool (*)(const void* cvar);
+    using FnCvarGetFlt  = float (*)(const void* cvar);
+    FnCvarFind    m_pfnCvarFind    = nullptr;
+    FnCvarGetInt  m_pfnCvarGetInt  = nullptr;
+    FnCvarGetBool m_pfnCvarGetBool = nullptr;
+    FnCvarGetFlt  m_pfnCvarGetFlt  = nullptr;
+
+    mutable std::unordered_map<std::wstring, void*>          m_cvarPtrCache;
+    mutable std::unordered_map<std::string, const uint8_t*>  m_exportAddrCache;
+    mutable std::unordered_map<std::string, K2WString>       m_paramNameCache;
 };
 
 struct JuvioShaderCompatEntry {

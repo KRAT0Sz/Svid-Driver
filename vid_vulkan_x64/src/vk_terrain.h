@@ -94,6 +94,8 @@ struct TerrainChunkGpu {
     VkDeviceMemory cliffIbMem = VK_NULL_HANDLE;
     uint32_t       cliffVertCount = 0;
     uint32_t       cliffIndexCount = 0;
+    float          cliffBoundsMin[3]{};
+    float          cliffBoundsMax[3]{};
     std::vector<CliffBatch> cliffBatches;
 };
 
@@ -158,7 +160,7 @@ public:
 
     void PreparePendingUpdates();
 
-    bool HasVisibleWater(float& outWaterZ) const noexcept;
+    bool HasVisibleWater(float& outWaterZ, const CCameraAbiView* cam = nullptr) const noexcept;
     void GetWorldDimensions(float& outW, float& outH) const noexcept {
         outW = static_cast<float>(m_tileWidth) * m_tileSize;
         outH = static_cast<float>(m_tileHeight) * m_tileSize;
@@ -173,6 +175,7 @@ public:
     void RenderWater(VkCommandBuffer cmd, const CCameraAbiView* cam,
                      uint32_t& uboCursor, uint32_t frameUboBase,
                      VkPipeline& lastPipe, VkDescriptorSet& lastTexSet);
+    void RenderDebugOverlays(const CCameraAbiView* cam);
 
 private:
     struct CliffMeshRef {

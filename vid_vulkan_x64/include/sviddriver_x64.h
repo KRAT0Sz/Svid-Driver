@@ -496,11 +496,37 @@ struct alignas(8) SSceneParticleSystemEntryAbiView {
 };
 static_assert(offsetof(SSceneParticleSystemEntryAbiView, pParticleSystem) == 0x08);
 
+// Verified against k2_x64.dll CSceneManager::AddPoly (0x18099ff00) and vid_d3d9_x64.dll CPolyRenderer::Render (0x18003bcd0).
+struct alignas(4) SSceneFaceVertAbiView {
+    float   x, y, z;   // +0x00
+    float   u, v;      // +0x0c
+    uint8_t col[4];    // +0x14 (r, g, b, a bytes)
+};
+static_assert(sizeof(SSceneFaceVertAbiView) == 0x18);
+
+struct alignas(8) SSceneFaceEntryAbiView {
+    const SSceneFaceVertAbiView* pVerts;     // +0x00
+    uint32_t                     uiNumVerts; // +0x08
+    ResHandle                    hMaterial;  // +0x0c
+    uint8_t                      bCull;      // +0x10
+    uint8_t                      pad_11[3];
+    int32_t                      iFlags;     // +0x14
+};
+static_assert(sizeof(SSceneFaceEntryAbiView) == 0x18);
+
 enum : uint32_t {
     K2_OBJTYPE_MODEL        = 0,
     K2_OBJTYPE_BILLBOARD    = 1,
     K2_OBJTYPE_BEAM         = 2,
     K2_OBJTYPE_GROUNDSPRITE = 3,
+
+    K2_POLY_DOUBLESIDED   = 1u << 1, // 0x002
+    K2_POLY_NO_DEPTH_TEST = 1u << 2, // 0x004
+    K2_POLY_WIREFRAME     = 1u << 3, // 0x008
+    K2_POLY_LINESTRIP     = 1u << 6, // 0x040
+    K2_POLY_LINELIST      = 1u << 7, // 0x080
+    K2_POLY_TRILIST       = 1u << 8, // 0x100
+    K2_POLY_POINTLIST     = 1u << 9, // 0x200
 
     K2_SCENEENT_SOLID_COLOR     = 1u << 1,
     K2_SCENEENT_NO_ZWRITE       = 1u << 5,
