@@ -194,7 +194,9 @@ struct alignas(8) CCameraAbiView {
     float    fZFar;           // +0x84
     float    fOrthoWidth;     // +0x88
     float    fOrthoHeight;    // +0x8c
-    uint8_t  pad_90[0x2c];
+    uint8_t  pad_90[0x10];
+    float    vReflectPlane[4]; // +0xa0 (world reflection plane normal.xyz, dist: dot(n, P) = dist)
+    uint8_t  pad_b0[0x0c];
     float    fCropLeft;       // +0xbc (PrepCamera: (newX - oldX) / oldWidth)
     float    fCropTop;        // +0xc0 (PrepCamera: (newY - oldY) / oldHeight)
     float    fCropRightAdd;   // +0xc4 (PrepCamera: (newW - oldW) / oldWidth <= 0)
@@ -205,6 +207,7 @@ struct alignas(8) CCameraAbiView {
     uint8_t  pad_139[0x07];
     CWorld*  pWorld;          // +0x140
 };
+static_assert(offsetof(CCameraAbiView, vReflectPlane) == 0xa0);
 static_assert(offsetof(CCameraAbiView, fCropLeft) == 0xbc);
 static_assert(offsetof(CCameraAbiView, bClipped) == 0xcc);
 static_assert(offsetof(CCameraAbiView, vAxisForward) == 0x0c);
@@ -508,6 +511,7 @@ enum : uint32_t {
     K2_SCENEENT_NO_LIGHTING     = 1u << 16,
     K2_SCENEENT_NO_ALPHATEST    = 1u << 18,
 
+    K2_CAM_NO_WORLD           = 1u << 7,
     K2_CAM_ORTHO              = 1u << 11,
     K2_CAM_INVERSEPROJECTION  = 1u << 12,
     K2_CAM_INFINITE           = 1u << 13,

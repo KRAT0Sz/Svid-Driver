@@ -190,7 +190,7 @@ std::string VkShaderCompiler::NormalizeSm3ToSpirvHlsl(const std::string& expande
     ReplaceAll(src, "#define TEXCOORDC(c) TEXCOORD##c",
                "#define TEXCOORDC_(c) TEXCOORD##c\n#define TEXCOORDC(c) TEXCOORDC_(c)");
 
-    if (!isPixel) {
+    {
         static const std::regex vsOutRe(R"(struct\s+VS_OUTPUT\s*\{[\s\S]*?\};)");
         static const std::regex posRe(R"(:\s*POSITION\b)");
         std::string patched;
@@ -203,7 +203,8 @@ std::string VkShaderCompiler::NormalizeSm3ToSpirvHlsl(const std::string& expande
         }
         patched.append(src, last, src.size() - last);
         src = std::move(patched);
-    } else {
+    }
+    if (isPixel) {
         static const std::regex psOutRe(R"(struct\s+PS_OUTPUT\s*\{[\s\S]*?\};)");
         static const std::regex colRe(R"(:\s*COLOR([0-3])?\b)");
         std::string patched;
@@ -316,31 +317,26 @@ bool VkShaderCompiler::CompileHlslToSpirv(const std::string& hlslSource, const w
         L"-T", targetProfile,
         L"-E", entryPoint,
         L"-fvk-use-dx-layout",
-        L"-DLIGHTING_QUALITY=0",
-        L"-DFALLOFF_QUALITY=0",
-        L"-DFOG_QUALITY=0",
-        L"-DFOG_TYPE=0",
-        L"-DSHADOWS=0",
-        L"-DFOG_OF_WAR=0",
-        L"-DNUM_POINT_LIGHTS=0",
-        L"-DTEXCOORDS=1",
-        L"-DGROUND_AMBIENT=0",
     };
-    if (!hasExtraDefPrefix(L"-DNUM_BONE_WEIGHTS=")) {
-        args.push_back(L"-DNUM_BONE_WEIGHTS=4");
-    }
-    if (!hasExtraDefPrefix(L"-DTEXCOORD_BONEINDEX=")) {
-        args.push_back(L"-DTEXCOORD_BONEINDEX=TEXCOORD2");
-    }
-    if (!hasExtraDefPrefix(L"-DTEXCOORD_BONEWEIGHT=")) {
-        args.push_back(L"-DTEXCOORD_BONEWEIGHT=TEXCOORD3");
-    }
-    if (!hasExtraDefPrefix(L"-DTEXKILL=")) {
-        args.push_back(L"-DTEXKILL=0");
-    }
-    if (!hasExtraDefPrefix(L"-DNUM_BONES=")) {
-        args.push_back(L"-DNUM_BONES=0");
-    }
+    auto pushDefaultDef = [&](const wchar_t* prefixEq, const wchar_t* defArg) {
+        if (!hasExtraDefPrefix(prefixEq)) {
+            args.push_back(defArg);
+        }
+    };
+    pushDefaultDef(L"-DLIGHTING_QUALITY=", L"-DLIGHTING_QUALITY=0");
+    pushDefaultDef(L"-DFALLOFF_QUALITY=", L"-DFALLOFF_QUALITY=0");
+    pushDefaultDef(L"-DFOG_QUALITY=", L"-DFOG_QUALITY=0");
+    pushDefaultDef(L"-DFOG_TYPE=", L"-DFOG_TYPE=0");
+    pushDefaultDef(L"-DSHADOWS=", L"-DSHADOWS=0");
+    pushDefaultDef(L"-DFOG_OF_WAR=", L"-DFOG_OF_WAR=0");
+    pushDefaultDef(L"-DNUM_POINT_LIGHTS=", L"-DNUM_POINT_LIGHTS=0");
+    pushDefaultDef(L"-DTEXCOORDS=", L"-DTEXCOORDS=1");
+    pushDefaultDef(L"-DGROUND_AMBIENT=", L"-DGROUND_AMBIENT=0");
+    pushDefaultDef(L"-DNUM_BONE_WEIGHTS=", L"-DNUM_BONE_WEIGHTS=4");
+    pushDefaultDef(L"-DTEXCOORD_BONEINDEX=", L"-DTEXCOORD_BONEINDEX=TEXCOORD2");
+    pushDefaultDef(L"-DTEXCOORD_BONEWEIGHT=", L"-DTEXCOORD_BONEWEIGHT=TEXCOORD3");
+    pushDefaultDef(L"-DTEXKILL=", L"-DTEXKILL=0");
+    pushDefaultDef(L"-DNUM_BONES=", L"-DNUM_BONES=0");
     for (const auto& ed : extraDefines) {
         if (!ed.empty()) args.push_back(ed.c_str());
     }

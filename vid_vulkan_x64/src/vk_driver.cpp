@@ -13,6 +13,7 @@ HINSTANCE        g_hInstance = nullptr;
 
 static int VK_Init() {
     g_k2.Init();
+    g_k2.RegisterEngineCvars();
     g_k2.LogInfo(L"VK_Init: initializing Vulkan adapters");
     return g_vk.InitAdapters() ? 1 : 0;
 }
@@ -91,6 +92,8 @@ static bool VK_TextureFilteringModeAvailable(ETextureFilteringModes eMode) {
     return g_vk.TextureFilteringAvailable(eMode);
 }
 
+static int g_vkFrameCount = 0;
+
 static bool VK_BeginFrame() {
     static bool s_logged = false;
     const bool ok = g_vk.BeginFrame();
@@ -102,12 +105,11 @@ static bool VK_BeginFrame() {
 }
 
 static void VK_EndFrame() {
-    static int s_frames = 0;
     g_vk.EndFrame();
-    ++s_frames;
-    if (s_frames == 1) {
+    ++g_vkFrameCount;
+    if (g_vkFrameCount == 1) {
         g_k2.LogInfo(L"VK_EndFrame: first frame presented");
-    } else if ((s_frames % 60) == 0) {
+    } else if ((g_vkFrameCount % 60) == 0) {
         g_k2.LogInfo(L"VK_EndFrame: 60 frames elapsed");
     }
 }
@@ -124,8 +126,7 @@ static void VK_RenderScene(CCamera& camera) {
 static void VK_Add2dRect(float x, float y, float w, float h,
                          float s1, float t1, float s2, float t2,
                          ResHandle hTexture, int iFlags, uint uiExtra) {
-    (void)uiExtra;
-    g_vk.Queue2dRect(x, y, w, h, s1, t1, s2, t2, hTexture, iFlags);
+    g_vk.Queue2dRect(x, y, w, h, s1, t1, s2, t2, hTexture, iFlags, uiExtra);
 }
 
 static void VK_Add2dQuad(const CVec2f& v1, const CVec2f& v2,
@@ -133,15 +134,13 @@ static void VK_Add2dQuad(const CVec2f& v1, const CVec2f& v2,
                          const CVec2f& t1, const CVec2f& t2,
                          const CVec2f& t3, const CVec2f& t4,
                          ResHandle hTexture, int iFlags, uint uiExtra) {
-    (void)uiExtra;
-    g_vk.Queue2dQuad(v1, v2, v3, v4, t1, t2, t3, t4, hTexture, iFlags);
+    g_vk.Queue2dQuad(v1, v2, v3, v4, t1, t2, t3, t4, hTexture, iFlags, uiExtra);
 }
 
 static void VK_Add2dTri(const CVec2f& v1, const CVec2f& v2, const CVec2f& v3,
                         const CVec2f& t1, const CVec2f& t2, const CVec2f& t3,
                         ResHandle hTexture, int iFlags, uint uiExtra) {
-    (void)uiExtra;
-    g_vk.Queue2dTri(v1, v2, v3, t1, t2, t3, hTexture, iFlags);
+    g_vk.Queue2dTri(v1, v2, v3, t1, t2, t3, hTexture, iFlags, uiExtra);
 }
 
 static void VK_Add2dLine(const CVec2f& v1, const CVec2f& v2,
@@ -174,11 +173,21 @@ static void VK_SetColor(CVec4f v4Color) {
 
 static void VK_Notify(EVidNotifyMessage eMsg, int iParam1, int iParam2, int iParam3,
                       void* pData, const K2WString& sResContext) {
-    (void)iParam1; (void)iParam2; (void)iParam3; (void)sResContext;
-    if (eMsg == VID_NOTIFY_NEW_WORLD) {
+    (void)sResContext;
+    const int msg = static_cast<int>(eMsg);
+    if (msg == 1 || msg == 8 || msg == 14) {
+        wchar_t nmsg[128]{};
+        ::swprintf_s(nmsg, L"VK_Notify: msg=%d p1=%d p2=%d p3=%d pData=%p", msg, iParam1, iParam2, iParam3, pData);
+        g_k2.LogInfo(nmsg);
+    }
+    if (msg == 1) { // VID_NOTIFY_NEW_WORLD
         g_vk.pWorld = static_cast<CWorld*>(pData);
-    } else if (eMsg == VID_NOTIFY_WORLD_DESTROYED) {
+        g_vk.OnWorldNotify(msg, iParam1, iParam2, iParam3, pData);
+    } else if (msg == 8) { // VID_NOTIFY_WORLD_DESTROYED
+        g_vk.OnWorldNotify(msg, iParam1, iParam2, iParam3, pData);
         g_vk.pWorld = nullptr;
+    } else {
+        g_vk.OnWorldNotify(msg, iParam1, iParam2, iParam3, pData);
     }
 }
 
@@ -376,7 +385,7 @@ static const CCamera* VK_GetCamera() {
 }
 
 static void VK_RenderFogofWar(float fClear, bool bTexture, float fLerp) {
-    (void)fClear; (void)bTexture; (void)fLerp;
+    g_vk.RenderFogofWar(fClear, bTexture, fLerp);
 }
 
 static void VK_UpdateFogofWar(const CBitmap& cBmp) {
@@ -384,12 +393,11 @@ static void VK_UpdateFogofWar(const CBitmap& cBmp) {
 }
 
 static void VK_ShowCursor(bool bShow) {
-    g_vk.cursorVisible = bShow;
-    ::ShowCursor(bShow ? TRUE : FALSE);
+    g_vk.SetCursorVisible(bShow);
 }
 
 static void VK_SetCursor(ResHandle hCursor) {
-    g_vk.cursorHandle = hCursor;
+    g_vk.SetCursorResource(hCursor);
 }
 
 static CVec4f VK_GetTextureColor(CTexture* pTexture) {

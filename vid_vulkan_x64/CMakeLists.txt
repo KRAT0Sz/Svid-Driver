@@ -11,6 +11,7 @@ add_library(vid_vulkan_x64 SHARED
     src/dllmain.cpp
     src/k2_bridge.cpp
     src/vk_context.cpp
+    src/vk_terrain.cpp
     src/vk_shader_compiler.cpp
     src/vk_texture_archive.cpp
     src/vk_driver.cpp

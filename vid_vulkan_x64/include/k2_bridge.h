@@ -16,6 +16,10 @@ enum class EffectShaderKind : uint8_t {
     FireTrail,
     Overlay,
     OverlayReveal,
+    Volume,
+    Refract,
+    RefractScroll,
+    Water,
     Effect3D,
 };
 
@@ -65,6 +69,10 @@ public:
     std::wstring ReadWString(const K2WString& s) const;
     void LogInfo(const wchar_t* msg) const;
     void LogWarning(const wchar_t* msg) const;
+    void SetSystemWindowHandle(void* hwnd) const;
+    bool GetCursorBitmapInfo(ResHandle hCursor, const uint8_t*& outPixels,
+                             int32_t& outW, int32_t& outH, int32_t& outBmpType,
+                             int32_t& outHotX, int32_t& outHotY) const;
 
     bool  TextureAssetExists(const K2WString& filename, int flags = 0) const;
     bool  LoadBitmapFromK2(const K2WString& filename, CBitmapAbiView* outBmp, bool monoAsAlpha = false) const;
@@ -94,7 +102,75 @@ public:
     bool  GetCvarBool(const char* mangledExport, bool fallback) const;
     float GetCvarFloat(const char* mangledExport, float fallback) const;
     bool  GetCvarUIntArray2(const char* mangledExport, uint32_t& outA, uint32_t& outB) const;
+
+    void  RegisterEngineCvars() const;
+    int   GetNamedCvarInt(const wchar_t* name, int fallback) const;
+    bool  GetNamedCvarBool(const wchar_t* name, bool fallback) const;
+    float GetNamedCvarFloat(const wchar_t* name, float fallback) const;
     bool  SetCvarUIntArray2(const char* mangledExport, uint32_t a, uint32_t b) const;
+
+    struct WorldInfo {
+        float    tileSize = 64.0f;
+        int32_t  tileWidth = 0;
+        int32_t  gridWidth = 0;
+        int32_t  tileHeight = 0;
+        int32_t  gridHeight = 0;
+        float    textureScale = 4.0f;
+        int32_t  texelDensity = 4;
+        void*    heightMap = nullptr;
+        void*    normalMap = nullptr;
+        void*    tangentMap = nullptr;
+        void*    colorMap = nullptr;
+        void*    materialList = nullptr;
+        void*    textureList = nullptr;
+        void*    tileMaterialMap = nullptr;
+        void*    tileFoliageMap = nullptr;
+        void*    tileSplitMap = nullptr;
+        void*    vertexFoliageMap = nullptr;
+        void*    entityList = nullptr;
+        void*    tileCliffMap = nullptr;
+        void*    waterMap = nullptr;
+    };
+
+    bool      GetTerrainLighting(CVec3f& outAmbient, CVec3f& outSunColor) const;
+    float     GetFoliageDrawDistance() const;
+    bool      IsSceneAABBVisible(const float bounds6[6]) const;
+    ResHandle RegisterResource(const wchar_t* path, uint32_t type, uint32_t flags = 0) const;
+    void      PrecacheModelSkin(ResHandle hModel, uint32_t hSkin = 0xffffffffu) const;
+    bool      ResolveTextureSlotIndices(ResHandle hTexture, int32_t& outIdx0, int32_t& outIdx1) const;
+
+    bool      QueryWorldInfo(const CWorld* world, WorldInfo& out) const;
+    bool      IsWorldTileVisible(const CWorld* world, int32_t tx, int32_t ty, int32_t layer) const;
+    bool      GetWorldRegion(const CWorld* world, int32_t comp, int32_t rect4[4], void* dst, int32_t pitch = 0) const;
+    float     GetWorldTerrainHeight(const CWorld* world, float x, float y) const;
+    float     GetHeightGridPoint(void* hmap, int32_t gx, int32_t gy) const;
+    CVec3f    GetVertexNormal(void* nmap, int32_t gx, int32_t gy) const;
+    CVec3f    GetVertexTangent(void* tmap, int32_t gx, int32_t gy) const;
+    uint32_t  GetVertexColorRGBA(void* cmap, int32_t gx, int32_t gy) const;
+    ResHandle GetMaterialListHandle(void* mlist, uint32_t id) const;
+    ResHandle GetTextureListHandle(void* tlist, uint32_t id) const;
+    uint32_t  GetTileMaterialID(void* tmmap, int32_t tx, int32_t ty, int32_t layer) const;
+    uint32_t  GetTileDiffuseTextureID(void* tmmap, int32_t tx, int32_t ty, int32_t layer) const;
+    uint32_t  GetTileNormalmapTextureID(void* tmmap, int32_t tx, int32_t ty, int32_t layer) const;
+    int32_t   GetTileSplit(void* tsmap, int32_t tx, int32_t ty) const;
+    uint8_t   GetTileCliff(void* tcmap, int32_t tx, int32_t ty) const;
+    void      CollectWorldEntities(void* entList, std::vector<const void*>& outEnts) const;
+
+    bool           WaterIsTileVisible(void* wmap, int32_t tx, int32_t ty) const;
+    uint32_t       WaterGetMaterialID(void* wmap, int32_t tx, int32_t ty) const;
+    uint8_t        WaterGetTileSplit(void* wmap, int32_t tx, int32_t ty) const;
+    uint32_t       WaterGetAlphaFlowmapRGBA(void* wmap, int32_t gx, int32_t gy) const;
+    const uint8_t* WaterGetAlphaFlowmapBuffer(void* wmap) const;
+    float          WaterGetHeight(void* wmap, int32_t gx, int32_t gy) const;
+    CVec3f         WaterGetNormal(void* wmap, int32_t gx, int32_t gy) const;
+    CVec3f         WaterGetTangent(void* wmap, int32_t gx, int32_t gy) const;
+
+    uint32_t FoliageGetTileTextureID(void* tfmap, int32_t tx, int32_t ty, int32_t layer) const;
+    uint8_t  FoliageGetNumCrossQuads(void* tfmap, int32_t tx, int32_t ty, int32_t layer) const;
+    uint8_t  FoliageGetFlags(void* tfmap, int32_t tx, int32_t ty, int32_t layer) const;
+    float    FoliageGetDensity(void* vfmap, int32_t gx, int32_t gy, int32_t layer) const;
+    CVec3f   FoliageGetSize(void* vfmap, int32_t gx, int32_t gy, int32_t layer) const;
+    CVec3f   FoliageGetVariance(void* vfmap, int32_t gx, int32_t gy, int32_t layer) const;
 
 private:
     void WriteLogLine(const wchar_t* prefix, const wchar_t* msg, bool isWarning) const;
@@ -126,6 +202,9 @@ private:
     using FnGetBone     = const void* (*)(const void* ck2Model, uint32_t idx);
     using FnSceneVec3Getter = CVec3f* (*)(void* sceneMgr, CVec3f* outRet);
     using FnUpdateSunPos    = void (*)(void* sceneMgr);
+    using FnSetWindowHandle = void (*)(void* k2System, void* hwnd);
+    using FnGetCursor       = void* (*)(void* resMgr, ResHandle hCursor);
+    using FnGetCursorBitmap = void* (*)(void* cursorObj);
     using FnMatGetParam     = const void* (*)(const void* mat, const K2WString& name);
     using FnParamGetFloat   = float (*)(const void* param, float fTime);
     using FnParamGetVec2    = CVec2f* (*)(const void* param, CVec2f* outRet, float fTime);
@@ -142,6 +221,10 @@ private:
     FnFileExists     m_pfnFileExists     = nullptr;
     const K2WString* m_pTsNull           = nullptr;
     void**           m_ppSceneManager    = nullptr;
+    void**           m_ppK2System        = nullptr;
+    FnSetWindowHandle m_pfnSetWindowHandle = nullptr;
+    FnGetCursor       m_pfnGetCursor       = nullptr;
+    FnGetCursorBitmap m_pfnGetCursorBitmap = nullptr;
     void**           m_ppResourceManager = nullptr;
     FnGetTexture     m_pfnGetTexture     = nullptr;
     FnGetMaterial    m_pfnGetMaterial    = nullptr;
@@ -163,6 +246,65 @@ private:
     FnParamGetVec2    m_pfnParamGetVec2     = nullptr;
     FnParamGetVec3    m_pfnParamGetVec3     = nullptr;
     FnParamGetVec4    m_pfnParamGetVec4     = nullptr;
+
+    using FnSceneFloatGetter = float (*)(void* sceneMgr);
+    using FnSceneAABBVis     = bool (*)(void* sceneMgr, const float* bbox6);
+    using FnRegisterRes      = ResHandle (*)(void* resMgr, const K2WString& path, uint32_t type, uint32_t flags);
+    using FnPrecacheSkin     = void (*)(void* resMgr, uint32_t hModel, uint32_t hSkin);
+    using FnWorldTileVis     = bool (*)(const void* world, int32_t tx, int32_t ty, int32_t layer);
+    using FnWorldGetRegion   = bool (*)(const void* world, int32_t comp, int32_t* rect4, void* dst, int32_t pitch);
+    using FnWorldTerrH       = float (*)(const void* world, float x, float y);
+    using FnHeightGridPt     = float (*)(void* hmap, int32_t gx, int32_t gy);
+    using FnGridVec3Ref      = const CVec3f* (*)(void* obj, int32_t gx, int32_t gy);
+    using FnGridU32Ref       = const uint32_t* (*)(void* obj, int32_t x, int32_t y);
+    using FnListHandle       = uint32_t (*)(void* list, uint32_t id);
+    using FnTileLayerU32     = uint32_t (*)(void* obj, int32_t tx, int32_t ty, int32_t layer);
+    using FnTileSplit        = int32_t (*)(const void* obj, int32_t tx, int32_t ty);
+    using FnTileCliff        = uint8_t (*)(void* obj, int32_t tx, int32_t ty);
+    using FnWorldEntGet      = const void* (*)(void* entList, uint32_t hEnt);
+    using FnWaterTileVis     = bool (*)(void* wmap, int32_t tx, int32_t ty);
+    using FnWaterU8Ref       = const uint8_t* (*)(void* wmap, int32_t tx, int32_t ty);
+    using FnWaterFloatRef    = const float* (*)(void* wmap, int32_t gx, int32_t gy);
+    using FnWaterBuf         = const uint8_t* (*)(void* wmap);
+    using FnFoliageTileU8    = uint8_t (*)(void* obj, int32_t tx, int32_t ty, int32_t layer);
+    using FnFoliageDensity   = float (*)(void* obj, int32_t gx, int32_t gy, int32_t layer);
+    using FnFoliageVec3Ref   = const CVec3f* (*)(void* obj, int32_t gx, int32_t gy, int32_t layer);
+
+    FnSceneVec3Getter  m_pfnGetTerrainAmbient  = nullptr;
+    FnSceneVec3Getter  m_pfnGetTerrainSun      = nullptr;
+    FnSceneFloatGetter m_pfnGetFoliageDist     = nullptr;
+    FnSceneAABBVis     m_pfnAABBIsVisible      = nullptr;
+    FnRegisterRes      m_pfnRegisterResource   = nullptr;
+    FnPrecacheSkin     m_pfnPrecacheSkin       = nullptr;
+    FnWorldTileVis     m_pfnWorldTileVisible   = nullptr;
+    FnWorldGetRegion   m_pfnWorldGetRegion     = nullptr;
+    FnWorldTerrH       m_pfnWorldTerrainHeight = nullptr;
+    FnHeightGridPt     m_pfnHeightGridPoint    = nullptr;
+    FnGridVec3Ref      m_pfnGetVertexNormal    = nullptr;
+    FnGridVec3Ref      m_pfnGetVertexTangent   = nullptr;
+    FnGridU32Ref       m_pfnGetVertexColor     = nullptr;
+    FnListHandle       m_pfnGetMaterialHandle  = nullptr;
+    FnListHandle       m_pfnGetTextureHandle   = nullptr;
+    FnTileLayerU32     m_pfnGetTileMatID       = nullptr;
+    FnTileLayerU32     m_pfnGetTileDiffTexID   = nullptr;
+    FnTileLayerU32     m_pfnGetTileNormTexID   = nullptr;
+    FnTileSplit        m_pfnGetTileSplit       = nullptr;
+    FnTileCliff        m_pfnGetTileCliff       = nullptr;
+    FnWorldEntGet      m_pfnGetWorldEntity     = nullptr;
+    FnWaterTileVis     m_pfnWaterTileVisible   = nullptr;
+    FnGridU32Ref       m_pfnWaterGetMaterial   = nullptr;
+    FnWaterU8Ref       m_pfnWaterGetTileSplit  = nullptr;
+    FnGridU32Ref       m_pfnWaterGetFlowmap    = nullptr;
+    FnWaterBuf         m_pfnWaterGetFlowBuf    = nullptr;
+    FnWaterFloatRef    m_pfnWaterGetHeight     = nullptr;
+    FnGridVec3Ref      m_pfnWaterGetNormal     = nullptr;
+    FnGridVec3Ref      m_pfnWaterGetTangent    = nullptr;
+    FnTileLayerU32     m_pfnFoliageTileTexID   = nullptr;
+    FnFoliageTileU8    m_pfnFoliageCrossQuads  = nullptr;
+    FnFoliageTileU8    m_pfnFoliageFlags       = nullptr;
+    FnFoliageDensity   m_pfnFoliageDensity     = nullptr;
+    FnFoliageVec3Ref   m_pfnFoliageSize        = nullptr;
+    FnFoliageVec3Ref   m_pfnFoliageVariance    = nullptr;
 };
 
 struct JuvioShaderCompatEntry {

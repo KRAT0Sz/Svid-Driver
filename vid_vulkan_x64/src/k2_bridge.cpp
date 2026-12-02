@@ -102,6 +102,14 @@ bool K2Bridge::Init() {
         ::GetProcAddress(m_hK2, "?TSNULL@@3V?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@B"));
     m_ppSceneManager = reinterpret_cast<void**>(
         ::GetProcAddress(m_hK2, "?g_pSceneManager@@3PEAVCSceneManager@@EA"));
+    m_ppK2System = reinterpret_cast<void**>(
+        ::GetProcAddress(m_hK2, "?K2System@@3AEAVCSystem@@EA"));
+    m_pfnSetWindowHandle = reinterpret_cast<FnSetWindowHandle>(
+        ::GetProcAddress(m_hK2, "?SetWindowHandle@CSystem@@QEAAXPEAX@Z"));
+    m_pfnGetCursor = reinterpret_cast<FnGetCursor>(
+        ::GetProcAddress(m_hK2, "?GetCursor@CResourceManager@@QEAAPEAVCCursor@@I@Z"));
+    m_pfnGetCursorBitmap = reinterpret_cast<FnGetCursorBitmap>(
+        ::GetProcAddress(m_hK2, "?GetBitmapPointer@CCursor@@QEAAPEAVCBitmap@@XZ"));
     m_ppResourceManager = reinterpret_cast<void**>(
         ::GetProcAddress(m_hK2, "?g_ResourceManager@@3AEAVCResourceManager@@EA"));
     m_pfnGetTexture = reinterpret_cast<FnGetTexture>(
@@ -144,6 +152,77 @@ bool K2Bridge::Init() {
         ::GetProcAddress(m_hK2, "?GetVec3@IMaterialParameter@@QEBA?AV?$CVec3@M@@M@Z"));
     m_pfnParamGetVec4 = reinterpret_cast<FnParamGetVec4>(
         ::GetProcAddress(m_hK2, "?GetVec4@IMaterialParameter@@QEBA?AV?$CVec4@M@@M@Z"));
+
+    m_pfnGetTerrainAmbient = reinterpret_cast<FnSceneVec3Getter>(
+        ::GetProcAddress(m_hK2, "?GetTerrainAmbientColor@CSceneManager@@QEAA?AV?$CVec3@M@@XZ"));
+    m_pfnGetTerrainSun = reinterpret_cast<FnSceneVec3Getter>(
+        ::GetProcAddress(m_hK2, "?GetTerrainSunColor@CSceneManager@@QEAA?AV?$CVec3@M@@XZ"));
+    m_pfnGetFoliageDist = reinterpret_cast<FnSceneFloatGetter>(
+        ::GetProcAddress(m_hK2, "?GetFoliageDrawDistance@CSceneManager@@QEAAMXZ"));
+    m_pfnAABBIsVisible = reinterpret_cast<FnSceneAABBVis>(
+        ::GetProcAddress(m_hK2, "?AABBIsVisible@CSceneManager@@QEAA_NAEBV?$CBoundingBox@M@@@Z"));
+    m_pfnRegisterResource = reinterpret_cast<FnRegisterRes>(
+        ::GetProcAddress(m_hK2, "?Register@CResourceManager@@QEAAIAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@II@Z"));
+    m_pfnPrecacheSkin = reinterpret_cast<FnPrecacheSkin>(
+        ::GetProcAddress(m_hK2, "?PrecacheSkin@CResourceManager@@QEAAXII@Z"));
+    m_pfnWorldTileVisible = reinterpret_cast<FnWorldTileVis>(
+        ::GetProcAddress(m_hK2, "?IsTileVisible@CWorld@@QEBA_NHHH@Z"));
+    m_pfnWorldGetRegion = reinterpret_cast<FnWorldGetRegion>(
+        ::GetProcAddress(m_hK2, "?GetRegion@CWorld@@QEBA_NW4EWorldComponent@@AEAV?$CRect@H@@PEAXH@Z"));
+    m_pfnWorldTerrainHeight = reinterpret_cast<FnWorldTerrH>(
+        ::GetProcAddress(m_hK2, "?GetTerrainHeight@CWorld@@QEBAMMM@Z"));
+    m_pfnHeightGridPoint = reinterpret_cast<FnHeightGridPt>(
+        ::GetProcAddress(m_hK2, "?GetGridPoint@CHeightMap@@QEAAMHH@Z"));
+    m_pfnGetVertexNormal = reinterpret_cast<FnGridVec3Ref>(
+        ::GetProcAddress(m_hK2, "?GetVertexNormal@CVertexNormalMap@@QEAAAEBV?$CVec3@M@@HH@Z"));
+    m_pfnGetVertexTangent = reinterpret_cast<FnGridVec3Ref>(
+        ::GetProcAddress(m_hK2, "?GetVertexTangent@CVertexTangentMap@@QEAAAEBV?$CVec3@M@@HH@Z"));
+    m_pfnGetVertexColor = reinterpret_cast<FnGridU32Ref>(
+        ::GetProcAddress(m_hK2, "?GetVertexColor@CVertexColorMap@@QEAAAEBV?$CVec4@E@@HH@Z"));
+    m_pfnGetMaterialHandle = reinterpret_cast<FnListHandle>(
+        ::GetProcAddress(m_hK2, "?GetMaterialHandle@CMaterialList@@QEAAII@Z"));
+    m_pfnGetTextureHandle = reinterpret_cast<FnListHandle>(
+        ::GetProcAddress(m_hK2, "?GetTextureHandle@CTextureList@@QEAAII@Z"));
+    m_pfnGetTileMatID = reinterpret_cast<FnTileLayerU32>(
+        ::GetProcAddress(m_hK2, "?GetTileMaterialID@CTileMaterialMap@@QEAAIHHH@Z"));
+    m_pfnGetTileDiffTexID = reinterpret_cast<FnTileLayerU32>(
+        ::GetProcAddress(m_hK2, "?GetTileDiffuseTextureID@CTileMaterialMap@@QEAAIHHH@Z"));
+    m_pfnGetTileNormTexID = reinterpret_cast<FnTileLayerU32>(
+        ::GetProcAddress(m_hK2, "?GetTileNormalmapTextureID@CTileMaterialMap@@QEAAIHHH@Z"));
+    m_pfnGetTileSplit = reinterpret_cast<FnTileSplit>(
+        ::GetProcAddress(m_hK2, "?GetTileSplit@CTileSplitMap@@QEBA?AW4ETileSplitType@@HH@Z"));
+    m_pfnGetTileCliff = reinterpret_cast<FnTileCliff>(
+        ::GetProcAddress(m_hK2, "?GetCliff@CTileCliffMap@@QEAAEHH@Z"));
+    m_pfnGetWorldEntity = reinterpret_cast<FnWorldEntGet>(
+        ::GetProcAddress(m_hK2, "?GetEntityByHandle@CWorldEntityList@@QEAAPEAVCWorldEntity@@I@Z"));
+    m_pfnWaterTileVisible = reinterpret_cast<FnWaterTileVis>(
+        ::GetProcAddress(m_hK2, "?IsTileVisible@CWaterMap@@QEAA?B_NHH@Z"));
+    m_pfnWaterGetMaterial = reinterpret_cast<FnGridU32Ref>(
+        ::GetProcAddress(m_hK2, "?GetMaterial@CWaterMap@@QEAAAEBIHH@Z"));
+    m_pfnWaterGetTileSplit = reinterpret_cast<FnWaterU8Ref>(
+        ::GetProcAddress(m_hK2, "?GetTileSplit@CWaterMap@@QEAAAEBEHH@Z"));
+    m_pfnWaterGetFlowmap = reinterpret_cast<FnGridU32Ref>(
+        ::GetProcAddress(m_hK2, "?GetAlphaFlowmap@CWaterMap@@QEAAAEBV?$CVec4@E@@HH@Z"));
+    m_pfnWaterGetFlowBuf = reinterpret_cast<FnWaterBuf>(
+        ::GetProcAddress(m_hK2, "?GetAlphaFlowmapBuffer@CWaterMap@@QEAAPEAEXZ"));
+    m_pfnWaterGetHeight = reinterpret_cast<FnWaterFloatRef>(
+        ::GetProcAddress(m_hK2, "?GetHeight@CWaterMap@@QEAAAEBMHH@Z"));
+    m_pfnWaterGetNormal = reinterpret_cast<FnGridVec3Ref>(
+        ::GetProcAddress(m_hK2, "?GetNormal@CWaterMap@@QEAAAEBV?$CVec3@M@@HH@Z"));
+    m_pfnWaterGetTangent = reinterpret_cast<FnGridVec3Ref>(
+        ::GetProcAddress(m_hK2, "?GetTangent@CWaterMap@@QEAAAEBV?$CVec3@M@@HH@Z"));
+    m_pfnFoliageTileTexID = reinterpret_cast<FnTileLayerU32>(
+        ::GetProcAddress(m_hK2, "?GetTileTextureID@CTileFoliageMap@@QEAAIHHH@Z"));
+    m_pfnFoliageCrossQuads = reinterpret_cast<FnFoliageTileU8>(
+        ::GetProcAddress(m_hK2, "?GetNumCrossQuads@CTileFoliageMap@@QEAAEHHH@Z"));
+    m_pfnFoliageFlags = reinterpret_cast<FnFoliageTileU8>(
+        ::GetProcAddress(m_hK2, "?GetFlags@CTileFoliageMap@@QEAAEHHH@Z"));
+    m_pfnFoliageDensity = reinterpret_cast<FnFoliageDensity>(
+        ::GetProcAddress(m_hK2, "?GetFoliageDensity@CVertexFoliageMap@@QEAAMHHH@Z"));
+    m_pfnFoliageSize = reinterpret_cast<FnFoliageVec3Ref>(
+        ::GetProcAddress(m_hK2, "?GetFoliageSize@CVertexFoliageMap@@QEAAAEBV?$CVec3@M@@HHH@Z"));
+    m_pfnFoliageVariance = reinterpret_cast<FnFoliageVec3Ref>(
+        ::GetProcAddress(m_hK2, "?GetFoliageVariance@CVertexFoliageMap@@QEAAAEBV?$CVec3@M@@HHH@Z"));
     return true;
 }
 
@@ -226,6 +305,53 @@ bool K2Bridge::AppendWStringToK2Vector(K2Vector<K2WString>& vec, const wchar_t* 
     slot->capacity = 7;
     AssignWString(slot, src);
     ++vec.last;
+    return true;
+}
+
+void K2Bridge::SetSystemWindowHandle(void* hwnd) const {
+    if (m_ppK2System && *m_ppK2System && m_pfnSetWindowHandle) {
+        m_pfnSetWindowHandle(*m_ppK2System, hwnd);
+    }
+}
+
+bool K2Bridge::GetCursorBitmapInfo(ResHandle hCursor, const uint8_t*& outPixels,
+                                     int32_t& outW, int32_t& outH, int32_t& outBmpType,
+                                     int32_t& outHotX, int32_t& outHotY) const {
+    outPixels = nullptr;
+    outW = 0;
+    outH = 0;
+    outBmpType = 0;
+    outHotX = 0;
+    outHotY = 0;
+    if (!m_ppResourceManager || !*m_ppResourceManager || !m_pfnGetCursor || !m_pfnGetCursorBitmap) {
+        return false;
+    }
+    void* cursorObj = m_pfnGetCursor(*m_ppResourceManager, hCursor);
+    if (!cursorObj) {
+        return false;
+    }
+    void* bmpObj = m_pfnGetCursorBitmap(cursorObj);
+    if (!bmpObj) {
+        return false;
+    }
+    const auto* bmpBytes = static_cast<const uint8_t*>(bmpObj);
+    const auto* curBytes = static_cast<const uint8_t*>(cursorObj);
+    const uint8_t* pixels = *reinterpret_cast<const uint8_t* const*>(bmpBytes + 0x00);
+    int32_t w = 0, h = 0, bmpType = 0, hotX = 0, hotY = 0;
+    std::memcpy(&w, bmpBytes + 0x0c, sizeof(int32_t));
+    std::memcpy(&h, bmpBytes + 0x10, sizeof(int32_t));
+    std::memcpy(&bmpType, bmpBytes + 0x14, sizeof(int32_t));
+    std::memcpy(&hotX, curBytes + 0x9c, sizeof(int32_t));
+    std::memcpy(&hotY, curBytes + 0xa0, sizeof(int32_t));
+    if (!pixels || w <= 0 || h <= 0 || w > 512 || h > 512) {
+        return false;
+    }
+    outPixels = pixels;
+    outW = w;
+    outH = h;
+    outBmpType = bmpType;
+    outHotX = hotX;
+    outHotY = hotY;
     return true;
 }
 
@@ -398,11 +524,14 @@ bool K2Bridge::ParsePhasePtr(const uint8_t* phaseBytes, MaterialPhaseInfo& outIn
 
         if (sName == "diffuse" || (sName == "diffuse0" && outInfo.diffuseTexIndex < 0)) {
             outInfo.diffuseTexIndex = idx1;
+        } else if (sName == "refraction" && outInfo.diffuseTexIndex < 0) {
+            outInfo.diffuseTexIndex = idx1;
         } else if (sName == "reveal") {
             outInfo.revealTexIndex = idx1;
             revIdx = idx;
-        } else if (sName == "normalmap" || (sName == "normalmap0" && outInfo.normalTexIndex < 0) ||
-                   (sName == "normalmap_0" && outInfo.normalTexIndex < 0)) {
+        } else if (sName == "normalmap" ||
+                   ((sName == "normalmap0" || sName == "normalmap_0" || sName == "normalmap1") &&
+                    outInfo.normalTexIndex < 0)) {
             outInfo.normalTexIndex = idx1;
             outInfo.normalSpecTexIndex = idx2;
         }
@@ -426,6 +555,15 @@ bool K2Bridge::ParsePhasePtr(const uint8_t* phaseBytes, MaterialPhaseInfo& outIn
         outInfo.effectShader = (revIdx >= 0) ? EffectShaderKind::RevealSeparate : EffectShaderKind::RevealDiffuse;
     } else if (psName == L"effect3d") {
         outInfo.effectShader = EffectShaderKind::Effect3D;
+    } else if (psName.find(L"effect_refract_scroll") != std::wstring::npos ||
+               outInfo.vsName.find(L"effect_refract_scroll") != std::wstring::npos) {
+        outInfo.effectShader = EffectShaderKind::RefractScroll;
+    } else if (psName.find(L"effect_refract") != std::wstring::npos ||
+               outInfo.vsName.find(L"effect_refract") != std::wstring::npos) {
+        outInfo.effectShader = EffectShaderKind::Refract;
+    } else if (psName.find(L"effect_water") != std::wstring::npos ||
+               outInfo.vsName.find(L"effect_water") != std::wstring::npos) {
+        outInfo.effectShader = EffectShaderKind::Water;
     } else {
         outInfo.effectShader = EffectShaderKind::Standard;
     }
@@ -510,7 +648,7 @@ bool K2Bridge::ResolveMaterialPhasePass(ResHandle hMaterial, int phase, uint32_t
     float diffCol[4]{1.0f, 1.0f, 1.0f, 1.0f};
     std::memcpy(diffCol, matBytes + 0xc8, sizeof(diffCol));
     for (int i = 0; i < 4; ++i) {
-        if (std::isfinite(diffCol[i]) && diffCol[i] >= 0.0f && diffCol[i] <= 10.0f) {
+        if (std::isfinite(diffCol[i]) && diffCol[i] >= -10.0f && diffCol[i] <= 10.0f) {
             outInfo.diffuseColor[i] = diffCol[i];
         }
     }
@@ -806,6 +944,394 @@ bool K2Bridge::GetCvarUIntArray2(const char* mangledExport, uint32_t& outA, uint
     outA = first[0];
     outB = first[1];
     return outA > 0 && outB > 0;
+}
+
+void K2Bridge::RegisterEngineCvars() const {
+    if (!m_hK2 || !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) return;
+    using FnFind = void* (*)(const K2WString&);
+    using FnCreateInt = void* (*)(const K2WString&, int, int);
+    using FnCreateBool = void* (*)(const K2WString&, bool, int);
+    using FnCreateFloat = void* (*)(const K2WString&, float, int);
+    auto pfnFind = reinterpret_cast<FnFind>(::GetProcAddress(
+        m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    auto pfnCreateInt = reinterpret_cast<FnCreateInt>(::GetProcAddress(
+        m_hK2, "?CreateInt@ICvar@@SAPEAV?$CCvar@HH@@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@HH@Z"));
+    auto pfnCreateBool = reinterpret_cast<FnCreateBool>(::GetProcAddress(
+        m_hK2, "?CreateBool@ICvar@@SAPEAV?$CCvar@_N_N@@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@_NH@Z"));
+    auto pfnCreateFloat = reinterpret_cast<FnCreateFloat>(::GetProcAddress(
+        m_hK2, "?CreateFloat@ICvar@@SAPEAV?$CCvar@MM@@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@MH@Z"));
+    if (!pfnFind || !pfnCreateInt || !pfnCreateBool) return;
+
+    constexpr int kCvarSaveConfig = 0x100;
+    auto ensureInt = [&](const wchar_t* name, int defVal) {
+        K2WString k2s{};
+        k2s.storage.inline_buf[0] = L'\0';
+        k2s.capacity = 7;
+        AssignWString(&k2s, name);
+        if (!pfnFind(k2s)) pfnCreateInt(k2s, defVal, kCvarSaveConfig);
+        FreeWString(&k2s);
+    };
+    auto ensureBool = [&](const wchar_t* name, bool defVal) {
+        K2WString k2s{};
+        k2s.storage.inline_buf[0] = L'\0';
+        k2s.capacity = 7;
+        AssignWString(&k2s, name);
+        if (!pfnFind(k2s)) pfnCreateBool(k2s, defVal, kCvarSaveConfig);
+        FreeWString(&k2s);
+    };
+    auto ensureFloat = [&](const wchar_t* name, float defVal) {
+        if (!pfnCreateFloat) return;
+        K2WString k2s{};
+        k2s.storage.inline_buf[0] = L'\0';
+        k2s.capacity = 7;
+        AssignWString(&k2s, name);
+        if (!pfnFind(k2s)) pfnCreateFloat(k2s, defVal, kCvarSaveConfig);
+        FreeWString(&k2s);
+    };
+
+    ensureInt(L"vid_shaderLightingQuality", 0);
+    ensureInt(L"vid_shaderFalloffQuality", 0);
+    ensureInt(L"vid_shaderFogQuality", 0);
+    ensureInt(L"vid_shaderWaterQuality", 1);
+    ensureBool(L"vid_reflections", true);
+    ensureBool(L"vid_sceneBuffer", true);
+    ensureInt(L"vid_waterDisMapSize", 1);
+    ensureInt(L"vid_reflectionMapSize", 1);
+    ensureBool(L"vid_shaderRimLighting", true);
+    ensureBool(L"vid_shaderSmoothSelfOcclude", true);
+    ensureBool(L"vid_shaderFakeSpec", true);
+
+    ensureInt(L"terrain_chunkSize", 64);
+    ensureInt(L"water_chunkSize", 64);
+    ensureInt(L"foliage_chunkSize", 16);
+    ensureBool(L"vid_terrainSinglePass", true);
+    ensureBool(L"vid_terrainAlphamap", true);
+    ensureBool(L"vid_terrainDerepeat", true);
+    ensureBool(L"vid_foliage", true);
+    ensureFloat(L"vid_foliageDensity", 1.0f);
+    ensureFloat(L"vid_foliageAnimateSpeed", 1.5f);
+    ensureFloat(L"vid_foliageAnimateStrength", 10.0f);
+    ensureFloat(L"vid_foliageFalloffDistance", 128.0f);
+    ensureFloat(L"vid_foliageMaxSlope", 0.7f);
+}
+
+float K2Bridge::GetNamedCvarFloat(const wchar_t* name, float fallback) const {
+    if (!m_hK2 || !name || !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
+        return fallback;
+    }
+    using FnFind = void* (*)(const K2WString&);
+    using FnGetFloat = float (*)(const K2WString&);
+    auto pfnFind = reinterpret_cast<FnFind>(::GetProcAddress(
+        m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    auto pfnGetFloat = reinterpret_cast<FnGetFloat>(::GetProcAddress(
+        m_hK2, "?GetFloat@ICvar@@SAMAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    if (!pfnFind || !pfnGetFloat) return fallback;
+
+    K2WString k2s{};
+    k2s.storage.inline_buf[0] = L'\0';
+    k2s.capacity = 7;
+    AssignWString(&k2s, name);
+    float res = fallback;
+    if (pfnFind(k2s)) {
+        res = pfnGetFloat(k2s);
+    }
+    FreeWString(&k2s);
+    return res;
+}
+
+bool K2Bridge::GetTerrainLighting(CVec3f& outAmbient, CVec3f& outSunColor) const {
+    if (!m_ppSceneManager || !*m_ppSceneManager || !m_pfnGetTerrainAmbient || !m_pfnGetTerrainSun) {
+        return false;
+    }
+    m_pfnGetTerrainAmbient(*m_ppSceneManager, &outAmbient);
+    m_pfnGetTerrainSun(*m_ppSceneManager, &outSunColor);
+    return true;
+}
+
+float K2Bridge::GetFoliageDrawDistance() const {
+    if (!m_ppSceneManager || !*m_ppSceneManager || !m_pfnGetFoliageDist) return 1500.0f;
+    return m_pfnGetFoliageDist(*m_ppSceneManager);
+}
+
+bool K2Bridge::IsSceneAABBVisible(const float bounds6[6]) const {
+    if (!bounds6 || !m_ppSceneManager || !*m_ppSceneManager || !m_pfnAABBIsVisible) return true;
+    return m_pfnAABBIsVisible(*m_ppSceneManager, bounds6);
+}
+
+ResHandle K2Bridge::RegisterResource(const wchar_t* path, uint32_t type, uint32_t flags) const {
+    if (!path || !*path || !m_ppResourceManager || !*m_ppResourceManager || !m_pfnRegisterResource ||
+        !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
+        return 0xffffffffu;
+    }
+    K2WString k2s{};
+    k2s.storage.inline_buf[0] = L'\0';
+    k2s.capacity = 7;
+    AssignWString(&k2s, path);
+    const ResHandle h = m_pfnRegisterResource(*m_ppResourceManager, k2s, type, flags);
+    FreeWString(&k2s);
+    return h;
+}
+
+void K2Bridge::PrecacheModelSkin(ResHandle hModel, uint32_t hSkin) const {
+    if (hModel == 0xffffffffu || !m_ppResourceManager || !*m_ppResourceManager || !m_pfnPrecacheSkin) return;
+    m_pfnPrecacheSkin(*m_ppResourceManager, hModel, hSkin);
+}
+
+bool K2Bridge::ResolveTextureSlotIndices(ResHandle hTexture, int32_t& outIdx0, int32_t& outIdx1) const {
+    outIdx0 = -1;
+    outIdx1 = -1;
+    if (hTexture == 0xffffffffu || !m_ppResourceManager || !*m_ppResourceManager || !m_pfnGetTexture) return false;
+    const auto* texObj = static_cast<const CTextureAbiView*>(m_pfnGetTexture(*m_ppResourceManager, hTexture));
+    if (!texObj) return false;
+    outIdx0 = texObj->iIndex;
+    outIdx1 = texObj->iIndex2;
+    return outIdx0 >= 0;
+}
+
+bool K2Bridge::QueryWorldInfo(const CWorld* world, WorldInfo& out) const {
+    if (!world) return false;
+    const auto* base = reinterpret_cast<const uint8_t*>(world);
+    std::memcpy(&out.tileSize, base + 0xa4, sizeof(out.tileSize));
+    std::memcpy(&out.tileWidth, base + 0xb4, sizeof(out.tileWidth));
+    std::memcpy(&out.gridWidth, base + 0xb8, sizeof(out.gridWidth));
+    std::memcpy(&out.tileHeight, base + 0xc8, sizeof(out.tileHeight));
+    std::memcpy(&out.gridHeight, base + 0xcc, sizeof(out.gridHeight));
+    std::memcpy(&out.textureScale, base + 0xdc, sizeof(out.textureScale));
+    std::memcpy(&out.texelDensity, base + 0xe0, sizeof(out.texelDensity));
+    std::memcpy(&out.heightMap, base + 0x2c0, sizeof(out.heightMap));
+    std::memcpy(&out.normalMap, base + 0x2d0, sizeof(out.normalMap));
+    std::memcpy(&out.tangentMap, base + 0x2d8, sizeof(out.tangentMap));
+    std::memcpy(&out.colorMap, base + 0x2e8, sizeof(out.colorMap));
+    std::memcpy(&out.materialList, base + 0x2f0, sizeof(out.materialList));
+    std::memcpy(&out.textureList, base + 0x2f8, sizeof(out.textureList));
+    std::memcpy(&out.tileMaterialMap, base + 0x300, sizeof(out.tileMaterialMap));
+    std::memcpy(&out.tileFoliageMap, base + 0x308, sizeof(out.tileFoliageMap));
+    std::memcpy(&out.tileSplitMap, base + 0x310, sizeof(out.tileSplitMap));
+    std::memcpy(&out.vertexFoliageMap, base + 0x318, sizeof(out.vertexFoliageMap));
+    std::memcpy(&out.entityList, base + 0x328, sizeof(out.entityList));
+    std::memcpy(&out.tileCliffMap, base + 0x378, sizeof(out.tileCliffMap));
+    std::memcpy(&out.waterMap, base + 0x3b0, sizeof(out.waterMap));
+    return out.tileWidth > 0 && out.tileHeight > 0 && out.tileSize > 0.0f;
+}
+
+bool K2Bridge::IsWorldTileVisible(const CWorld* world, int32_t tx, int32_t ty, int32_t layer) const {
+    if (!world || !m_pfnWorldTileVisible) return true;
+    return m_pfnWorldTileVisible(world, tx, ty, layer);
+}
+
+bool K2Bridge::GetWorldRegion(const CWorld* world, int32_t comp, int32_t rect4[4], void* dst, int32_t pitch) const {
+    if (!world || !rect4 || !dst || !m_pfnWorldGetRegion) return false;
+    return m_pfnWorldGetRegion(world, comp, rect4, dst, pitch);
+}
+
+float K2Bridge::GetWorldTerrainHeight(const CWorld* world, float x, float y) const {
+    if (!world || !m_pfnWorldTerrainHeight) return 0.0f;
+    return m_pfnWorldTerrainHeight(world, x, y);
+}
+
+float K2Bridge::GetHeightGridPoint(void* hmap, int32_t gx, int32_t gy) const {
+    if (!hmap || !m_pfnHeightGridPoint) return 0.0f;
+    return m_pfnHeightGridPoint(hmap, gx, gy);
+}
+
+CVec3f K2Bridge::GetVertexNormal(void* nmap, int32_t gx, int32_t gy) const {
+    if (!nmap || !m_pfnGetVertexNormal) return {0.0f, 0.0f, 1.0f};
+    const CVec3f* p = m_pfnGetVertexNormal(nmap, gx, gy);
+    return p ? *p : CVec3f{0.0f, 0.0f, 1.0f};
+}
+
+CVec3f K2Bridge::GetVertexTangent(void* tmap, int32_t gx, int32_t gy) const {
+    if (!tmap || !m_pfnGetVertexTangent) return {1.0f, 0.0f, 0.0f};
+    const CVec3f* p = m_pfnGetVertexTangent(tmap, gx, gy);
+    return p ? *p : CVec3f{1.0f, 0.0f, 0.0f};
+}
+
+uint32_t K2Bridge::GetVertexColorRGBA(void* cmap, int32_t gx, int32_t gy) const {
+    if (!cmap || !m_pfnGetVertexColor) return 0xffffffffu;
+    const uint32_t* p = m_pfnGetVertexColor(cmap, gx, gy);
+    return p ? *p : 0xffffffffu;
+}
+
+ResHandle K2Bridge::GetMaterialListHandle(void* mlist, uint32_t id) const {
+    if (!mlist || !m_pfnGetMaterialHandle) return 0xffffffffu;
+    return m_pfnGetMaterialHandle(mlist, id);
+}
+
+ResHandle K2Bridge::GetTextureListHandle(void* tlist, uint32_t id) const {
+    if (!tlist || !m_pfnGetTextureHandle) return 0xffffffffu;
+    return m_pfnGetTextureHandle(tlist, id);
+}
+
+uint32_t K2Bridge::GetTileMaterialID(void* tmmap, int32_t tx, int32_t ty, int32_t layer) const {
+    if (!tmmap || !m_pfnGetTileMatID) return 0u;
+    return m_pfnGetTileMatID(tmmap, tx, ty, layer);
+}
+
+uint32_t K2Bridge::GetTileDiffuseTextureID(void* tmmap, int32_t tx, int32_t ty, int32_t layer) const {
+    if (!tmmap || !m_pfnGetTileDiffTexID) return 0xffffffffu;
+    return m_pfnGetTileDiffTexID(tmmap, tx, ty, layer);
+}
+
+uint32_t K2Bridge::GetTileNormalmapTextureID(void* tmmap, int32_t tx, int32_t ty, int32_t layer) const {
+    if (!tmmap || !m_pfnGetTileNormTexID) return 0xffffffffu;
+    return m_pfnGetTileNormTexID(tmmap, tx, ty, layer);
+}
+
+int32_t K2Bridge::GetTileSplit(void* tsmap, int32_t tx, int32_t ty) const {
+    if (!tsmap || !m_pfnGetTileSplit) return 0;
+    return m_pfnGetTileSplit(tsmap, tx, ty);
+}
+
+uint8_t K2Bridge::GetTileCliff(void* tcmap, int32_t tx, int32_t ty) const {
+    if (!tcmap || !m_pfnGetTileCliff) return 0;
+    return m_pfnGetTileCliff(tcmap, tx, ty);
+}
+
+void K2Bridge::CollectWorldEntities(void* entList, std::vector<const void*>& outEnts) const {
+    outEnts.clear();
+    if (!entList || !m_pfnGetWorldEntity) return;
+    const auto* base = static_cast<const uint8_t*>(entList);
+    const uint32_t* first = nullptr;
+    const uint32_t* last = nullptr;
+    std::memcpy(&first, base + 0x98, sizeof(first));
+    std::memcpy(&last, base + 0xa0, sizeof(last));
+    if (!first || !last || last <= first) return;
+    const size_t count = static_cast<size_t>(last - first);
+    if (count > 100000u) return;
+    outEnts.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t h = first[i];
+        if (h == 0xffffffffu) continue;
+        if (const void* ent = m_pfnGetWorldEntity(entList, h)) {
+            outEnts.push_back(ent);
+        }
+    }
+}
+
+bool K2Bridge::WaterIsTileVisible(void* wmap, int32_t tx, int32_t ty) const {
+    if (!wmap || !m_pfnWaterTileVisible) return false;
+    return m_pfnWaterTileVisible(wmap, tx, ty);
+}
+
+uint32_t K2Bridge::WaterGetMaterialID(void* wmap, int32_t tx, int32_t ty) const {
+    if (!wmap || !m_pfnWaterGetMaterial) return 0u;
+    const uint32_t* p = m_pfnWaterGetMaterial(wmap, tx, ty);
+    return p ? *p : 0u;
+}
+
+uint8_t K2Bridge::WaterGetTileSplit(void* wmap, int32_t tx, int32_t ty) const {
+    if (!wmap || !m_pfnWaterGetTileSplit) return 0;
+    const uint8_t* p = m_pfnWaterGetTileSplit(wmap, tx, ty);
+    return p ? *p : 0;
+}
+
+uint32_t K2Bridge::WaterGetAlphaFlowmapRGBA(void* wmap, int32_t gx, int32_t gy) const {
+    if (!wmap || !m_pfnWaterGetFlowmap) return 0u;
+    const uint32_t* p = m_pfnWaterGetFlowmap(wmap, gx, gy);
+    return p ? *p : 0u;
+}
+
+const uint8_t* K2Bridge::WaterGetAlphaFlowmapBuffer(void* wmap) const {
+    if (!wmap || !m_pfnWaterGetFlowBuf) return nullptr;
+    return m_pfnWaterGetFlowBuf(wmap);
+}
+
+float K2Bridge::WaterGetHeight(void* wmap, int32_t gx, int32_t gy) const {
+    if (!wmap || !m_pfnWaterGetHeight) return 0.0f;
+    const float* p = m_pfnWaterGetHeight(wmap, gx, gy);
+    return p ? *p : 0.0f;
+}
+
+CVec3f K2Bridge::WaterGetNormal(void* wmap, int32_t gx, int32_t gy) const {
+    if (!wmap || !m_pfnWaterGetNormal) return {0.0f, 0.0f, 1.0f};
+    const CVec3f* p = m_pfnWaterGetNormal(wmap, gx, gy);
+    return p ? *p : CVec3f{0.0f, 0.0f, 1.0f};
+}
+
+CVec3f K2Bridge::WaterGetTangent(void* wmap, int32_t gx, int32_t gy) const {
+    if (!wmap || !m_pfnWaterGetTangent) return {1.0f, 0.0f, 0.0f};
+    const CVec3f* p = m_pfnWaterGetTangent(wmap, gx, gy);
+    return p ? *p : CVec3f{1.0f, 0.0f, 0.0f};
+}
+
+uint32_t K2Bridge::FoliageGetTileTextureID(void* tfmap, int32_t tx, int32_t ty, int32_t layer) const {
+    if (!tfmap || !m_pfnFoliageTileTexID) return 0xffffffffu;
+    return m_pfnFoliageTileTexID(tfmap, tx, ty, layer);
+}
+
+uint8_t K2Bridge::FoliageGetNumCrossQuads(void* tfmap, int32_t tx, int32_t ty, int32_t layer) const {
+    if (!tfmap || !m_pfnFoliageCrossQuads) return 0;
+    return m_pfnFoliageCrossQuads(tfmap, tx, ty, layer);
+}
+
+uint8_t K2Bridge::FoliageGetFlags(void* tfmap, int32_t tx, int32_t ty, int32_t layer) const {
+    if (!tfmap || !m_pfnFoliageFlags) return 0;
+    return m_pfnFoliageFlags(tfmap, tx, ty, layer);
+}
+
+float K2Bridge::FoliageGetDensity(void* vfmap, int32_t gx, int32_t gy, int32_t layer) const {
+    if (!vfmap || !m_pfnFoliageDensity) return 0.0f;
+    return m_pfnFoliageDensity(vfmap, gx, gy, layer);
+}
+
+CVec3f K2Bridge::FoliageGetSize(void* vfmap, int32_t gx, int32_t gy, int32_t layer) const {
+    if (!vfmap || !m_pfnFoliageSize) return {1.0f, 1.0f, 1.0f};
+    const CVec3f* p = m_pfnFoliageSize(vfmap, gx, gy, layer);
+    return p ? *p : CVec3f{1.0f, 1.0f, 1.0f};
+}
+
+CVec3f K2Bridge::FoliageGetVariance(void* vfmap, int32_t gx, int32_t gy, int32_t layer) const {
+    if (!vfmap || !m_pfnFoliageVariance) return {0.0f, 0.0f, 0.0f};
+    const CVec3f* p = m_pfnFoliageVariance(vfmap, gx, gy, layer);
+    return p ? *p : CVec3f{0.0f, 0.0f, 0.0f};
+}
+
+int K2Bridge::GetNamedCvarInt(const wchar_t* name, int fallback) const {
+    if (!m_hK2 || !name || !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
+        return fallback;
+    }
+    using FnFind = void* (*)(const K2WString&);
+    using FnGetInt = int (*)(const K2WString&);
+    auto pfnFind = reinterpret_cast<FnFind>(::GetProcAddress(
+        m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    auto pfnGetInt = reinterpret_cast<FnGetInt>(::GetProcAddress(
+        m_hK2, "?GetInteger@ICvar@@SAHAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    if (!pfnFind || !pfnGetInt) return fallback;
+
+    K2WString k2s{};
+    k2s.storage.inline_buf[0] = L'\0';
+    k2s.capacity = 7;
+    AssignWString(&k2s, name);
+    int res = fallback;
+    if (pfnFind(k2s)) {
+        res = pfnGetInt(k2s);
+    }
+    FreeWString(&k2s);
+    return res;
+}
+
+bool K2Bridge::GetNamedCvarBool(const wchar_t* name, bool fallback) const {
+    if (!m_hK2 || !name || !m_pfnHeapMalloc || !m_pfnHeapFree || !m_ppMicroHeapMgr || !*m_ppMicroHeapMgr) {
+        return fallback;
+    }
+    using FnFind = void* (*)(const K2WString&);
+    using FnGetBool = bool (*)(const K2WString&);
+    auto pfnFind = reinterpret_cast<FnFind>(::GetProcAddress(
+        m_hK2, "?Find@ICvar@@SAPEAV1@AEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    auto pfnGetBool = reinterpret_cast<FnGetBool>(::GetProcAddress(
+        m_hK2, "?GetBool@ICvar@@SA_NAEBV?$basic_string@_WU?$char_traits@_W@std@@V?$K2StringAllocator@_W@@@std@@@Z"));
+    if (!pfnFind || !pfnGetBool) return fallback;
+
+    K2WString k2s{};
+    k2s.storage.inline_buf[0] = L'\0';
+    k2s.capacity = 7;
+    AssignWString(&k2s, name);
+    bool res = fallback;
+    if (pfnFind(k2s)) {
+        res = pfnGetBool(k2s);
+    }
+    FreeWString(&k2s);
+    return res;
 }
 
 bool K2Bridge::SetCvarUIntArray2(const char* mangledExport, uint32_t a, uint32_t b) const {
